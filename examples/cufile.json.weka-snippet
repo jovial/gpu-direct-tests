@@ -1,0 +1,29 @@
+// Weka-relevant settings to MERGE into /etc/cufile.json on each GPU client.
+// Do not replace the whole file - keep the other defaults shipped by libcufile.
+// cufile.json allows // comments.
+{
+    "logging": {
+        "dir": "/var/log/cufile",          // must exist and be writable
+        "level": "ERROR"                    // INFO / DEBUG / TRACE while troubleshooting
+    },
+    "properties": {
+        // IPv4 addresses of THIS node's RDMA NICs that the Weka client uses.
+        // One per NIC; ideally one NIC per GPU, on the same PCIe switch.
+        // Per-node file: these differ on every host.
+        "rdma_dev_addr_list": [ "10.10.1.21", "10.10.2.21" ],
+
+        // true  = if GDS can't be used, fall back to POSIX I/O through host memory (silent, slow)
+        // false = fail the I/O instead. Use false while validating.
+        "allow_compat_mode": true,
+
+        // Spread I/O across all NICs in rdma_dev_addr_list instead of only the nearest one.
+        // Leave false where each GPU has its own nearby NIC.
+        "rdma_dynamic_routing": false
+    },
+    "fs": {
+        "weka": {
+            // GPU-direct writes (not only reads). Needs a Weka version that supports it.
+            "rdma_write_support": true
+        }
+    }
+}

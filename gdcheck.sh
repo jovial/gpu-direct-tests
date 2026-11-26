@@ -1,0 +1,961 @@
+#!/usr/bin/env bash
+#
+# gdcheck.sh - GPUDirect RDMA and GPUDirect Storage (WekaFS) readiness checker.
+#
+# Runs a series of configuration and functional checks and prints a tick or a
+# cross for each one, followed by an overall verdict for:
+#   * GPUDirect RDMA      (GPU memory <-> RDMA NIC, no host bounce)
+#   * GPUDirect Storage   (GPU memory <-> WekaFS via cuFile, no host bounce)
+#
+# Exit status: 0 = no failures, 1 = at least one FAIL, 2 = usage error.
+# Run as root for full coverage (ACS / lspci capabilities, nvidia-fs stats).
+#
+# Single self-contained file so it can be scp'd to any node.
+
+set -o pipefail
+export LC_ALL=C
+
+PROG=${0##*/}
+CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+
+# ---------------------------------------------------------------- options ---
+WEKA_MOUNT=""
+GPU_ID=""
+RDMA_DEV=""
+RUN_GDR=1
+RUN_GDS=1
+RUN_FUNC=1
+GDSIO_SIZE=1G
+GDSIO_IO=1M
+GDSIO_THREADS=4
+NCCL_TESTS=""
+KEEP=0
+ASCII=0
+VERBOSE=0
+LOGDIR=""
+
+usage() {
+    cat <<EOF
+Usage: $PROG [options]
+
+Checks GPUDirect RDMA and GPUDirect Storage (WekaFS) readiness on this node.
+
+Options:
+  -m, --weka-mount DIR   Directory on a WekaFS mount to run GDS I/O tests in
+                         (default: first wekafs mount found)
+  -g, --gpu N            GPU index to test (default: 0)
+  -d, --rdma-dev DEV     RDMA device for perftest (default: closest active NIC to the GPU)
+      --only gdr|gds     Only run GPUDirect RDMA or GPUDirect Storage checks
+      --no-func          Skip functional tests (perftest / NCCL / gdsio)
+      --size SIZE        gdsio file size per thread (default: $GDSIO_SIZE)
+      --io-size SIZE     gdsio I/O size (default: $GDSIO_IO)
+      --threads N        gdsio threads (default: $GDSIO_THREADS)
+      --nccl-tests DIR   Directory containing nccl-tests binaries (all_reduce_perf)
+      --logdir DIR       Where to write command logs (default: ./gdcheck-<host>-<time>)
+      --keep             Keep gdsio test files on the Weka mount
+      --ascii            Use [PASS]/[FAIL] instead of tick/cross symbols
+  -v, --verbose          Print extra detail
+  -h, --help             This help
+
+Environment: CUDA_HOME (default /usr/local/cuda), CUFILE_ENV_PATH_JSON (default /etc/cufile.json)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -m|--weka-mount) WEKA_MOUNT=$2; shift 2 ;;
+        -g|--gpu)        GPU_ID=$2; shift 2 ;;
+        -d|--rdma-dev)   RDMA_DEV=$2; shift 2 ;;
+        --only)
+            case $2 in
+                gdr) RUN_GDS=0 ;;
+                gds) RUN_GDR=0 ;;
+                *) echo "--only takes gdr or gds" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
+        --no-func)       RUN_FUNC=0; shift ;;
+        --size)          GDSIO_SIZE=$2; shift 2 ;;
+        --io-size)       GDSIO_IO=$2; shift 2 ;;
+        --threads)       GDSIO_THREADS=$2; shift 2 ;;
+        --nccl-tests)    NCCL_TESTS=$2; shift 2 ;;
+        --logdir)        LOGDIR=$2; shift 2 ;;
+        --keep)          KEEP=1; shift ;;
+        --ascii)         ASCII=1; shift ;;
+        -v|--verbose)    VERBOSE=1; shift ;;
+        -h|--help)       usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+# ----------------------------------------------------------------- output ---
+if [[ -t 1 ]]; then
+    C_G=$'\e[32m' C_R=$'\e[31m' C_Y=$'\e[33m' C_D=$'\e[2m' C_B=$'\e[1m' C_0=$'\e[0m'
+else
+    C_G='' C_R='' C_Y='' C_D='' C_B='' C_0=''
+fi
+if [[ $ASCII -eq 1 ]]; then
+    S_PASS='[PASS]' S_FAIL='[FAIL]' S_WARN='[WARN]' S_SKIP='[SKIP]' S_INFO='[INFO]'
+else
+    S_PASS='✔' S_FAIL='✘' S_WARN='!' S_SKIP='-' S_INFO='i'
+fi
+
+SECTION=""
+RESULTS=()
+N_PASS=0 N_FAIL=0 N_WARN=0 N_SKIP=0
+
+record() {
+    local st=$1 msg=$2 hint=${3:-} sym
+    case $st in
+        PASS) sym="${C_G}${S_PASS}${C_0}"; ((N_PASS++)) ;;
+        FAIL) sym="${C_R}${S_FAIL}${C_0}"; ((N_FAIL++)) ;;
+        WARN) sym="${C_Y}${S_WARN}${C_0}"; ((N_WARN++)) ;;
+        SKIP) sym="${C_D}${S_SKIP}${C_0}"; ((N_SKIP++)) ;;
+        INFO) sym="${C_D}${S_INFO}${C_0}" ;;
+    esac
+    printf '  %s %s\n' "$sym" "$msg"
+    [[ -n $hint ]] && printf '      %s-> %s%s\n' "$C_D" "$hint" "$C_0"
+    RESULTS+=("$st|$SECTION|$msg|$hint")
+}
+pass()   { record PASS "$@"; }
+fail()   { record FAIL "$@"; }
+warn()   { record WARN "$@"; }
+skip()   { record SKIP "$@"; }
+info()   { record INFO "$@"; }
+detail() { printf '      %s%s%s\n' "$C_D" "$*" "$C_0"; }
+vdetail() { [[ $VERBOSE -eq 1 ]] && detail "$@"; return 0; }
+section() { SECTION=$1; printf '\n%s== %s ==%s\n' "$C_B" "$1" "$C_0"; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# run NAME TIMEOUT CMD... : output to $LOGDIR/NAME.log, returns command rc
+run() {
+    local name=$1 t=$2
+    shift 2
+    {
+        echo "\$ $*"
+        timeout --kill-after=10 "$t" "$@"
+    } >"$LOGDIR/$name.log" 2>&1
+}
+
+# Normalise nvidia-smi bus id 00000000:3B:00.0 -> 0000:3b:00.0
+norm_bdf() { local b=${1,,}; echo "${b: -12}"; }
+
+ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }
+
+# ------------------------------------------------------------------ state ---
+HAVE_GPU=0
+GPU_IDX=()
+declare -A GPU_BDF GPU_NAME BEST_NIC BEST_LVL RDMA_PORT RDMA_LL RDMA_BDF
+ACTIVE_RDMA=()
+OPEN_KMOD=0
+PEERMEM=0
+DMABUF=0
+IS_VM=0
+GDR_FUNC=""      # PASS / FAIL / "" (not run)
+GDS_FUNC=""
+TESTDIR=""
+GDSIO=""
+GDSCHECK=""
+CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
+RW_STATS_ORIG=""
+PERF_PID=""
+
+cleanup() {
+    [[ -n $PERF_PID ]] && kill "$PERF_PID" 2>/dev/null
+    if [[ -n $RW_STATS_ORIG && -w /sys/module/nvidia_fs/parameters/rw_stats_enabled ]]; then
+        echo "$RW_STATS_ORIG" >/sys/module/nvidia_fs/parameters/rw_stats_enabled 2>/dev/null
+    fi
+    if [[ $KEEP -eq 0 && -n $TESTDIR && -d $TESTDIR ]]; then
+        rm -rf -- "$TESTDIR"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+[[ -z $LOGDIR ]] && LOGDIR="./gdcheck-$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$LOGDIR" || { echo "Cannot create log dir $LOGDIR" >&2; exit 2; }
+LOGDIR=$(cd "$LOGDIR" && pwd)
+
+# Helper for cufile.json: it allows // comments, so strip them before parsing.
+CUFILE_PY="$LOGDIR/cufile_tool.py"
+cat >"$CUFILE_PY" <<'PYEOF'
+import json, re, sys
+
+def load(path):
+    src = open(path).read()
+    out, i, n, in_str = [], 0, len(src), False
+    while i < n:
+        c = src[i]
+        if in_str:
+            out.append(c)
+            if c == '\\' and i + 1 < n:
+                out.append(src[i + 1]); i += 1
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True; out.append(c)
+        elif src.startswith('//', i):
+            while i < n and src[i] != '\n':
+                i += 1
+            continue
+        elif src.startswith('/*', i):
+            j = src.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        else:
+            out.append(c)
+        i += 1
+    txt = re.sub(r',(\s*[}\]])', r'\1', ''.join(out))
+    return json.loads(txt)
+
+def get(d, *keys, default=None):
+    for k in keys:
+        if not isinstance(d, dict) or k not in d:
+            return default
+        d = d[k]
+    return d
+
+def b(v):
+    return '' if v is None else str(v).lower()
+
+cmd, path = sys.argv[1], sys.argv[2]
+try:
+    cfg = load(path)
+except Exception as e:
+    print("ERROR=%s" % str(e).replace('\n', ' '))
+    sys.exit(1)
+
+if cmd == 'show':
+    p = cfg.get('properties', {})
+    print("allow_compat_mode=%s" % b(p.get('allow_compat_mode')))
+    print("rdma_dev_addr_list=%s" % ','.join(p.get('rdma_dev_addr_list') or []))
+    print("use_poll_mode=%s" % b(p.get('use_poll_mode')))
+    print("max_direct_io_size_kb=%s" % b(p.get('max_direct_io_size_kb')))
+    print("weka_rdma_write_support=%s" % b(get(cfg, 'fs', 'weka', 'rdma_write_support')))
+    print("logging_level=%s" % b(get(cfg, 'logging', 'level')))
+    print("gds_rdma_write_support=%s" % b(get(cfg, 'properties', 'gds_rdma_write_support')))
+elif cmd == 'strict':
+    # Copy with compat (POSIX bounce-buffer) fallback disabled so that a broken
+    # GDS path fails loudly instead of silently running at CPU speed.
+    out, logdir = sys.argv[3], sys.argv[4]
+    cfg.setdefault('properties', {})['allow_compat_mode'] = False
+    cfg.setdefault('logging', {})
+    cfg['logging']['dir'] = logdir
+    cfg['logging']['level'] = 'INFO'
+    json.dump(cfg, open(out, 'w'), indent=2)
+PYEOF
+
+# ================================================================ checks ===
+
+check_platform() {
+    section "Platform"
+    local os
+    os=$( (. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown OS}") )
+    info "$(hostname -s): $os, kernel $(uname -r)"
+
+    if [[ $EUID -eq 0 ]]; then
+        pass "Running as root"
+    else
+        warn "Not running as root" "ACS/PCIe capability, nvidia-fs counters and some GDS checks are limited; re-run with sudo"
+    fi
+
+    local virt
+    virt=$(systemd-detect-virt 2>/dev/null)
+    if [[ -z $virt || $virt == none ]]; then
+        pass "Bare metal (no hypervisor detected)"
+    else
+        IS_VM=1
+        warn "Running under virtualisation ($virt)" "GPUDirect in a VM needs GPU and NIC passed through with peer-to-peer allowed by the host; see docs/blockers.md#virtual-machines"
+    fi
+
+    if have mokutil; then
+        if mokutil --sb-state 2>&1 | grep -q 'SecureBoot enabled'; then
+            warn "Secure Boot enabled" "DKMS-built modules (nvidia-fs, nvidia_peermem, DOCA-OFED) must be signed with an enrolled MOK key or they will not load"
+        else
+            pass "Secure Boot disabled"
+        fi
+    fi
+
+    local ml
+    ml=$(ulimit -l)
+    if [[ $ml == unlimited ]]; then
+        pass "Locked memory limit (ulimit -l) is unlimited"
+    else
+        fail "Locked memory limit (ulimit -l) is ${ml} KiB" "RDMA memory registration needs it: add '* - memlock unlimited' in /etc/security/limits.d/, LimitMEMLOCK=infinity for systemd units, --ulimit memlock=-1 for containers"
+    fi
+}
+
+check_gpu() {
+    section "GPU"
+    if ! have nvidia-smi; then
+        fail "nvidia-smi not found" "Install the NVIDIA driver, e.g. apt install nvidia-driver-<ver>-server-open (open modules needed for DMA-BUF)"
+        return
+    fi
+    local q
+    if ! q=$(nvidia-smi --query-gpu=index,pci.bus_id,name,driver_version,persistence_mode --format=csv,noheader 2>&1); then
+        fail "nvidia-smi failed: $(head -1 <<<"$q")" "Check 'dmesg | grep -i nvrm'; the driver may not be loaded or doesn't match the kernel"
+        return
+    fi
+    if [[ -z $q ]]; then
+        fail "No NVIDIA GPUs visible"
+        return
+    fi
+    local idx bus name drv pm driver="" pm_off=()
+    while IFS=, read -r idx bus name drv pm; do
+        idx=${idx// /}
+        GPU_IDX+=("$idx")
+        GPU_BDF[$idx]=$(norm_bdf "${bus// /}")
+        GPU_NAME[$idx]=${name# }
+        driver=${drv// /}
+        [[ ${pm// /} == Enabled ]] || pm_off+=("$idx")
+    done <<<"$q"
+    HAVE_GPU=1
+    pass "${#GPU_IDX[@]} GPU(s) visible, driver $driver"
+    for idx in "${GPU_IDX[@]}"; do detail "GPU$idx ${GPU_NAME[$idx]} @ ${GPU_BDF[$idx]}"; done
+
+    if [[ -z $GPU_ID ]]; then
+        GPU_ID=${GPU_IDX[0]}
+    elif [[ -z ${GPU_BDF[$GPU_ID]:-} ]]; then
+        fail "Requested GPU $GPU_ID does not exist"
+        GPU_ID=${GPU_IDX[0]}
+    fi
+    info "Functional tests will use GPU$GPU_ID"
+
+    if grep -qi 'open kernel module' /proc/driver/nvidia/version 2>/dev/null ||
+        modinfo nvidia 2>/dev/null | grep -q '^license:.*Dual MIT/GPL'; then
+        OPEN_KMOD=1
+        pass "NVIDIA open kernel modules in use"
+    else
+        warn "NVIDIA proprietary kernel modules in use" "DMA-BUF based GPUDirect RDMA needs the open kernel modules (nvidia_peermem still works)"
+    fi
+
+    if [[ ${#pm_off[@]} -gt 0 ]]; then
+        warn "Persistence mode disabled on GPU(s): ${pm_off[*]}" "Enable nvidia-persistenced (or nvidia-smi -pm 1) so driver state isn't torn down between jobs"
+    else
+        pass "Persistence mode enabled"
+    fi
+
+    local small=() bar1
+    for idx in "${GPU_IDX[@]}"; do
+        bar1=$(nvidia-smi -q -d MEMORY -i "$idx" 2>/dev/null | awk '/BAR1 Memory Usage/{f=1} f&&/Total/{print $3; exit}')
+        vdetail "GPU$idx BAR1 total: ${bar1:-?} MiB"
+        [[ -n $bar1 && $bar1 -lt 1024 ]] && small+=("GPU$idx=${bar1}MiB")
+    done
+    if [[ ${#small[@]} -gt 0 ]]; then
+        warn "Small BAR1 aperture: ${small[*]}" "GPUDirect maps GPU memory through BAR1; enable 'Above 4G decoding'/'Resizable BAR' in BIOS, or keep GDS/GDR buffers small"
+    else
+        pass "BAR1 aperture size OK"
+    fi
+
+    if [[ -x $CUDA_HOME/bin/nvcc ]]; then
+        info "CUDA toolkit: $("$CUDA_HOME"/bin/nvcc --version | awk -F', ' '/release/{print $2}') at $CUDA_HOME"
+    else
+        info "CUDA toolkit not found at $CUDA_HOME (set CUDA_HOME if installed elsewhere)"
+    fi
+}
+
+check_rdma() {
+    section "RDMA"
+    if ! compgen -G '/sys/class/infiniband/*' >/dev/null; then
+        fail "No RDMA devices (/sys/class/infiniband is empty)" "Load mlx5_ib and install rdma-core, or DOCA-OFED"
+        return
+    fi
+    local d dev p port st ll rate nd bdf
+    for d in /sys/class/infiniband/*; do
+        dev=${d##*/}
+        bdf=$(basename "$(readlink -f "$d/device")")
+        RDMA_BDF[$dev]=$bdf
+        for p in "$d"/ports/*; do
+            port=${p##*/}
+            st=$(cat "$p/state" 2>/dev/null)
+            ll=$(cat "$p/link_layer" 2>/dev/null)
+            rate=$(cat "$p/rate" 2>/dev/null)
+            nd=$(ls "$d/device/net" 2>/dev/null | tr '\n' ' ')
+            if [[ $st == *ACTIVE* ]]; then
+                ACTIVE_RDMA+=("$dev")
+                RDMA_PORT[$dev]=$port
+                RDMA_LL[$dev]=$ll
+                detail "$dev/$port ACTIVE  $ll  $rate  ${nd:+netdev: $nd} ($bdf)"
+            else
+                vdetail "$dev/$port ${st#*: }  $ll ($bdf)"
+            fi
+        done
+    done
+    if [[ ${#ACTIVE_RDMA[@]} -gt 0 ]]; then
+        pass "${#ACTIVE_RDMA[@]} active RDMA port(s)"
+    else
+        fail "No RDMA port is ACTIVE" "Check cabling, subnet manager (IB: 'sminfo') or link state ('rdma link')"
+    fi
+
+    if have ofed_info; then
+        pass "Mellanox/NVIDIA OFED stack: $(ofed_info -s 2>/dev/null | tr -d ':')"
+    else
+        info "No MLNX_OFED/DOCA-OFED detected (inbox rdma-core)" "nvidia_peermem needs OFED's peer-memory API; with inbox drivers use DMA-BUF"
+    fi
+
+    if have ibv_devinfo; then
+        pass "libibverbs user-space tools installed"
+    else
+        warn "ibv_devinfo not found" "apt install ibverbs-utils rdma-core"
+    fi
+}
+
+nic_rank() {
+    case $1 in X) echo 0 ;; PIX) echo 1 ;; PXB) echo 2 ;; PHB) echo 3 ;; NODE) echo 4 ;; SYS) echo 5 ;; *) echo 9 ;; esac
+}
+
+check_topology() {
+    section "PCIe topology"
+    if [[ $HAVE_GPU -eq 0 ]]; then skip "No GPU - topology checks skipped"; return; fi
+
+    # --- GPU <-> NIC affinity from nvidia-smi topo -m
+    nvidia-smi topo -m 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >"$LOGDIR/topo.log"
+    local parsed
+    parsed=$(awk '
+        NR==1 { for (i=1; i<=NF; i++) { if ($i=="CPU") break; h[i]=$i; n=i }; next }
+        /^GPU[0-9]+[ \t]/ { for (i=2; i<=n+1; i++) { c=h[i-1]; if (c !~ /^GPU[0-9]+$/) print "LINK", $1, c, $i } }
+        /^[ \t]*NIC[0-9]+:/ { s=$0; gsub(/[ \t]/, "", s); split(s, a, ":"); print "LEGEND", a[1], a[2] }
+    ' "$LOGDIR/topo.log")
+    declare -A legend
+    local kind a b c
+    while read -r kind a b c; do
+        [[ $kind == LEGEND ]] && legend[$a]=$b
+    done <<<"$parsed"
+    local g nic lvl best_r r
+    for g in "${GPU_IDX[@]}"; do
+        best_r=99
+        while read -r kind a b c; do
+            [[ $kind == LINK && $a == "GPU$g" ]] || continue
+            nic=${legend[$b]:-$b}
+            [[ " ${ACTIVE_RDMA[*]} " == *" $nic "* ]] || continue
+            r=$(nic_rank "$c")
+            if ((r < best_r)); then best_r=$r; BEST_NIC[$g]=$nic; BEST_LVL[$g]=$c; fi
+        done <<<"$parsed"
+    done
+    for g in "${GPU_IDX[@]}"; do
+        nic=${BEST_NIC[$g]:-}
+        lvl=${BEST_LVL[$g]:-}
+        if [[ -z $nic ]]; then
+            warn "GPU$g: no active RDMA NIC found in 'nvidia-smi topo -m'" "See $LOGDIR/topo.log"
+        elif [[ $lvl == PIX || $lvl == PXB ]]; then
+            pass "GPU$g -> $nic is $lvl (same PCIe switch)"
+        elif [[ $lvl == PHB ]]; then
+            warn "GPU$g -> $nic is PHB (via CPU host bridge)" "Works, but peer-to-peer goes through the root complex; bandwidth depends on the CPU"
+        else
+            warn "GPU$g -> nearest active NIC $nic is $lvl" "Cross-NUMA/socket path: NCCL won't use GDR by default (NCCL_NET_GDR_LEVEL) and bandwidth suffers; prefer a NIC under the same switch"
+        fi
+    done
+    if [[ -z $RDMA_DEV ]]; then
+        RDMA_DEV=${BEST_NIC[$GPU_ID]:-${ACTIVE_RDMA[0]:-}}
+    fi
+
+    # --- IOMMU mode for GPUs and RDMA NICs
+    local bdf type devs=() bad=()
+    for g in "${GPU_IDX[@]}"; do devs+=("GPU$g=${GPU_BDF[$g]}"); done
+    for nic in "${ACTIVE_RDMA[@]}"; do devs+=("$nic=${RDMA_BDF[$nic]}"); done
+    local item modes=""
+    for item in "${devs[@]}"; do
+        bdf=${item#*=}
+        if [[ -e /sys/bus/pci/devices/$bdf/iommu_group ]]; then
+            type=$(cat "/sys/bus/pci/devices/$bdf/iommu_group/type" 2>/dev/null || echo unknown)
+        else
+            type=off
+        fi
+        modes+="${item%%=*}:$type "
+        [[ $type == DMA* ]] && bad+=("${item%%=*}")
+    done
+    vdetail "IOMMU: $modes"
+    if [[ ${#bad[@]} -gt 0 ]]; then
+        fail "IOMMU is translating DMA for: ${bad[*]}" "GDS/GDR need the IOMMU off or in passthrough: add 'iommu=pt' (plus intel_iommu=on / amd_iommu=on if needed) to the kernel cmdline and reboot"
+    else
+        pass "IOMMU off or passthrough for GPUs and NICs ($(tr ' ' '\n' <<<"$modes" | cut -d: -f2 | sort -u | xargs))"
+    fi
+
+    # --- ACS on PCIe switch downstream ports above GPUs/NICs
+    if [[ $IS_VM -eq 1 ]]; then
+        info "ACS check skipped in a VM (must be checked on the hypervisor)"
+    elif [[ $EUID -ne 0 ]]; then
+        skip "ACS check needs root (lspci capabilities)"
+    elif ! have lspci; then
+        skip "lspci not installed (pciutils)"
+    else
+        local bridges=() br acs_on=()
+        for item in "${devs[@]}"; do
+            bdf=${item#*=}
+            mapfile -t -O "${#bridges[@]}" bridges < <(readlink -f "/sys/bus/pci/devices/$bdf" |
+                grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]' | head -n -1)
+        done
+        for br in $(printf '%s\n' "${bridges[@]}" | sort -u); do
+            local out
+            out=$(lspci -vvv -s "$br" 2>/dev/null)
+            grep -q 'Downstream Port' <<<"$out" || continue
+            grep -q 'ACSCtl:.*SrcValid+' <<<"$out" && acs_on+=("$br")
+        done
+        if [[ ${#acs_on[@]} -gt 0 ]]; then
+            warn "ACS enabled on PCIe switch port(s): ${acs_on[*]}" "ACS forces peer-to-peer traffic up to the root complex (slow or broken GPUDirect). Disable ACS in BIOS or with setpci at boot; see docs/blockers.md#acs"
+        else
+            pass "ACS not redirecting P2P on PCIe switch ports above GPUs/NICs"
+        fi
+    fi
+
+    # --- Link width
+    local cw mw narrow=()
+    for item in "${devs[@]}"; do
+        bdf=${item#*=}
+        cw=$(cat "/sys/bus/pci/devices/$bdf/current_link_width" 2>/dev/null)
+        mw=$(cat "/sys/bus/pci/devices/$bdf/max_link_width" 2>/dev/null)
+        [[ -n $cw && -n $mw && $cw =~ ^[0-9]+$ && $mw =~ ^[0-9]+$ && $cw -lt $mw ]] && narrow+=("${item%%=*}:x$cw/x$mw")
+    done
+    if [[ ${#narrow[@]} -gt 0 ]]; then
+        warn "PCIe link trained below max width: ${narrow[*]}" "Reseat the card / check riser and slot wiring"
+    else
+        pass "PCIe links at full width"
+    fi
+}
+
+check_gdr() {
+    section "GPUDirect RDMA"
+    if lsmod | grep -q '^nvidia_peermem '; then
+        PEERMEM=1
+        pass "nvidia_peermem module loaded"
+    elif lsmod | grep -q '^nv_peer_mem '; then
+        PEERMEM=1
+        pass "Legacy nv_peer_mem module loaded"
+    elif modinfo nvidia_peermem >/dev/null 2>&1; then
+        warn "nvidia_peermem installed but not loaded" "modprobe nvidia_peermem; persist with: echo nvidia_peermem > /etc/modules-load.d/nvidia-peermem.conf. 'Invalid argument' means the driver wasn't built against MLNX/DOCA-OFED"
+    else
+        info "nvidia_peermem not installed"
+    fi
+
+    # DMA-BUF: kernel >= 5.12, open GPU kernel modules, rdma-core with ibv_reg_dmabuf_mr
+    local kv libv dmabuf_lib=0
+    kv=$(uname -r | cut -d- -f1)
+    libv=$(ldconfig -p 2>/dev/null | awk '/libibverbs\.so\.1 /{print $NF; exit}')
+    [[ -n $libv ]] && grep -qa ibv_reg_dmabuf_mr "$libv" && dmabuf_lib=1
+    if ver_ge "$kv" 5.12 && [[ $OPEN_KMOD -eq 1 && $dmabuf_lib -eq 1 ]]; then
+        DMABUF=1
+        pass "DMA-BUF GPUDirect RDMA supported (kernel $kv, open modules, rdma-core)"
+    else
+        local why=()
+        ver_ge "$kv" 5.12 || why+=("kernel < 5.12")
+        [[ $OPEN_KMOD -eq 1 ]] || why+=("not using open GPU kernel modules")
+        [[ $dmabuf_lib -eq 1 ]] || why+=("libibverbs lacks ibv_reg_dmabuf_mr")
+        info "DMA-BUF path unavailable: ${why[*]}"
+    fi
+
+    if [[ $PEERMEM -eq 1 || $DMABUF -eq 1 ]]; then
+        local m=()
+        [[ $PEERMEM -eq 1 ]] && m+=(peermem)
+        [[ $DMABUF -eq 1 ]] && m+=(dmabuf)
+        pass "GPUDirect RDMA mechanism available: ${m[*]}"
+    else
+        fail "No GPUDirect RDMA mechanism (neither nvidia_peermem nor DMA-BUF)" "Load nvidia_peermem (needs DOCA/MLNX-OFED) or switch to the open GPU kernel modules for DMA-BUF; see docs/blockers.md"
+    fi
+
+    if [[ $RUN_FUNC -eq 0 ]]; then skip "Functional GDR tests skipped (--no-func)"; return; fi
+    if [[ $HAVE_GPU -eq 0 || -z $RDMA_DEV ]]; then skip "Functional GDR test needs a GPU and an active RDMA device"; return; fi
+    gdr_perftest
+    gdr_nccl
+}
+
+# Pick a RoCE v2 IPv4 GID index for Ethernet link layer
+roce_gid_index() {
+    local dev=$1 port=$2 t i gid
+    for t in /sys/class/infiniband/"$dev"/ports/"$port"/gid_attrs/types/*; do
+        i=${t##*/}
+        [[ $(cat "$t" 2>/dev/null) == "RoCE v2" ]] || continue
+        gid=$(cat "/sys/class/infiniband/$dev/ports/$port/gids/$i" 2>/dev/null)
+        [[ $gid == 0000:0000:0000:0000:0000:ffff:* ]] && { echo "$i"; return; }
+    done
+}
+
+gdr_perftest() {
+    if ! have ib_write_bw; then
+        warn "perftest (ib_write_bw) not installed - functional GDR test skipped" "Install perftest built with CUDA support; see docs/blockers.md#perftest"
+        return
+    fi
+    local helptxt
+    helptxt=$(ib_write_bw --help 2>&1)
+    if ! grep -q -- '--use_cuda' <<<"$helptxt"; then
+        warn "ib_write_bw was built without CUDA support - functional GDR test skipped" "Rebuild perftest: ./configure CUDA_H_PATH=$CUDA_HOME/include/cuda.h && make"
+        return
+    fi
+    local port=${RDMA_PORT[$RDMA_DEV]:-1} extra=() modes=() mode
+    if [[ ${RDMA_LL[$RDMA_DEV]:-} == Ethernet ]]; then
+        local gi
+        gi=$(roce_gid_index "$RDMA_DEV" "$port")
+        [[ -n $gi ]] && extra+=(-x "$gi")
+    fi
+    [[ $PEERMEM -eq 1 ]] && modes+=(peermem)
+    [[ $DMABUF -eq 1 ]] && grep -q -- '--use_cuda_dmabuf' <<<"$helptxt" && modes+=(dmabuf)
+    [[ ${#modes[@]} -eq 0 ]] && modes=(peermem)   # try anyway to show the failure
+
+    for mode in "${modes[@]}"; do
+        local cuda=(--use_cuda="$GPU_ID") tcp=$((18515 + RANDOM % 2000)) bw
+        [[ $mode == dmabuf ]] && cuda+=(--use_cuda_dmabuf)
+        local args=(-d "$RDMA_DEV" -i "$port" "${cuda[@]}" -s 1048576 -n 5000 --report_gbits -F -p "$tcp" "${extra[@]}")
+        run "perftest-$mode-server" 90 ib_write_bw "${args[@]}" &
+        PERF_PID=$!
+        sleep 2
+        run "perftest-$mode-client" 60 ib_write_bw "${args[@]}" 127.0.0.1
+        local rc=$?
+        wait "$PERF_PID" 2>/dev/null
+        PERF_PID=""
+        bw=$(awk '$1=="1048576" {print $4}' "$LOGDIR/perftest-$mode-client.log" | tail -1)
+        if [[ $rc -eq 0 && -n $bw ]]; then
+            GDR_FUNC=PASS
+            pass "ib_write_bw GPU$GPU_ID<->GPU$GPU_ID loopback via $RDMA_DEV ($mode): $bw Gb/s" "Loopback stays inside the HCA; use tools/gdr-perftest-2node.sh for a real link test"
+        else
+            [[ $GDR_FUNC == PASS ]] || GDR_FUNC=FAIL
+            fail "ib_write_bw with GPU memory ($mode) failed on $RDMA_DEV" "See $LOGDIR/perftest-$mode-{server,client}.log ('Couldn't allocate MR' = GPU memory can't be registered with the NIC)"
+            vdetail "$(tail -3 "$LOGDIR/perftest-$mode-client.log")"
+        fi
+    done
+}
+
+gdr_nccl() {
+    local bin=""
+    if [[ -n $NCCL_TESTS && -x $NCCL_TESTS/all_reduce_perf ]]; then
+        bin=$NCCL_TESTS/all_reduce_perf
+    elif have all_reduce_perf; then
+        bin=$(command -v all_reduce_perf)
+    fi
+    if [[ -z $bin ]]; then
+        vdetail "nccl-tests not found; NCCL GDR check skipped (use --nccl-tests DIR)"
+        return
+    fi
+    if [[ ${#GPU_IDX[@]} -lt 2 ]]; then
+        skip "NCCL GDR check needs >= 2 GPUs"
+        return
+    fi
+    # Disable P2P and SHM so the two local GPUs must talk through the NIC.
+    run nccl 180 env NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 \
+        "$bin" -b 64M -e 64M -g 2
+    local rc=$?
+    if [[ $rc -ne 0 ]]; then
+        fail "NCCL all_reduce over the NIC failed" "See $LOGDIR/nccl.log"
+    elif grep -qE 'via NET/IB/[0-9]+(\([0-9]+\))?/GDRDMA' "$LOGDIR/nccl.log"; then
+        GDR_FUNC=PASS
+        pass "NCCL uses GPUDirect RDMA (NET/IB/.../GDRDMA)"
+    elif grep -q 'via NET/' "$LOGDIR/nccl.log"; then
+        warn "NCCL uses the network but not GDRDMA" "Check 'GPU Direct RDMA' lines in $LOGDIR/nccl.log; often GPU-NIC distance exceeds NCCL_NET_GDR_LEVEL"
+    else
+        warn "Could not tell which NCCL transport was used" "See $LOGDIR/nccl.log"
+    fi
+}
+
+check_gds() {
+    section "GPUDirect Storage"
+    local d
+    for d in "$CUDA_HOME/gds/tools" /usr/local/cuda/gds/tools /usr/local/cuda-*/gds/tools; do
+        [[ -z $GDSIO && -x $d/gdsio ]] && GDSIO=$d/gdsio
+        if [[ -z $GDSCHECK ]]; then
+            [[ -x $d/gdscheck ]] && GDSCHECK=$d/gdscheck
+            [[ -z $GDSCHECK && -x $d/gdscheck.py ]] && GDSCHECK=$d/gdscheck.py
+        fi
+    done
+    [[ -z $GDSIO ]] && have gdsio && GDSIO=$(command -v gdsio)
+    [[ -z $GDSCHECK ]] && have gdscheck && GDSCHECK=$(command -v gdscheck)
+
+    if ldconfig -p 2>/dev/null | grep -q 'libcufile\.so'; then
+        pass "libcufile installed"
+    else
+        fail "libcufile not found" "Install GDS from the NVIDIA CUDA apt repo: apt install nvidia-gds (or nvidia-gds-<cuda-ver>)"
+    fi
+    [[ -n $GDSIO ]] && pass "gdsio found: $GDSIO" || warn "gdsio not found" "Part of the nvidia-gds package ($CUDA_HOME/gds/tools/gdsio)"
+
+    if lsmod | grep -q '^nvidia_fs '; then
+        pass "nvidia-fs module loaded ($(awk '{print $NF; exit}' /proc/driver/nvidia-fs/version 2>/dev/null))"
+        if grep -q 'Mellanox PeerDirect Supported: False' /proc/driver/nvidia-fs/stats 2>/dev/null; then
+            fail "nvidia-fs reports 'Mellanox PeerDirect Supported: False'" "Install DOCA/MLNX-OFED first, then rebuild nvidia-fs (dkms autoinstall or reinstall nvidia-fs-dkms) and load nvidia_peermem"
+        fi
+        ls /dev/nvidia-fs* >/dev/null 2>&1 || fail "/dev/nvidia-fs* device nodes missing" "Reload nvidia-fs; in containers pass /dev/nvidia-fs* through"
+    elif modinfo nvidia-fs >/dev/null 2>&1; then
+        fail "nvidia-fs installed but not loaded" "modprobe nvidia-fs; then restart the Weka client (weka local restart) so it registers with nvidia-fs"
+    else
+        fail "nvidia-fs kernel module not installed" "apt install nvidia-fs-dkms (from the CUDA repo); WekaFS GDS needs it"
+    fi
+
+    # cufile.json
+    if [[ ! -r $CUFILE_JSON ]]; then
+        fail "cufile.json not found at $CUFILE_JSON" "Installed by libcufile; set CUFILE_ENV_PATH_JSON if it lives elsewhere"
+    else
+        local cfg
+        cfg=$(python3 "$CUFILE_PY" show "$CUFILE_JSON" 2>&1)
+        if grep -q '^ERROR=' <<<"$cfg" || [[ -z $cfg ]]; then
+            fail "Cannot parse $CUFILE_JSON: ${cfg#ERROR=}"
+        else
+            pass "cufile.json parsed: $CUFILE_JSON"
+            local compat addrs wekaw
+            compat=$(sed -n 's/^allow_compat_mode=//p' <<<"$cfg")
+            addrs=$(sed -n 's/^rdma_dev_addr_list=//p' <<<"$cfg")
+            wekaw=$(sed -n 's/^weka_rdma_write_support=//p' <<<"$cfg")
+            vdetail "$(tr '\n' ' ' <<<"$cfg")"
+
+            if [[ -z $addrs ]]; then
+                fail "rdma_dev_addr_list is empty in cufile.json" "WekaFS GDS uses cuFile userspace RDMA: list the IPv4 addresses of this client's RDMA NICs (see docs/weka-gds-setup.md)"
+            else
+                local ip ifc rl
+                for ip in ${addrs//,/ }; do
+                    ifc=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$ip" '{split($4, a, "/"); if (a[1]==ip) {print $2; exit}}')
+                    if [[ -z $ifc ]]; then
+                        fail "rdma_dev_addr_list: $ip is not configured on this host" "Each node needs its own cufile.json listing its own NIC IPs"
+                        continue
+                    fi
+                    rl=$(rdma link show 2>/dev/null | awk -v n="$ifc" '{for (i=1;i<NF;i++) if ($i=="netdev" && $(i+1)==n) print $2, $4}' | head -1)
+                    if [[ -z $rl ]]; then
+                        fail "rdma_dev_addr_list: $ip ($ifc) is not on an RDMA device"
+                    elif [[ $rl == *ACTIVE* ]]; then
+                        pass "rdma_dev_addr_list: $ip -> $ifc -> ${rl%% *} (ACTIVE)"
+                    else
+                        fail "rdma_dev_addr_list: $ip -> $ifc -> ${rl%% *} is not ACTIVE"
+                    fi
+                done
+            fi
+            if [[ $compat == true ]]; then
+                warn "allow_compat_mode=true" "If GDS fails cuFile silently falls back to slow CPU bounce-buffer I/O; this tool disables it during the functional test"
+            fi
+            if [[ $wekaw != true ]]; then
+                warn "fs.weka.rdma_write_support is not true" "GDS writes to WekaFS will go via the compat path; set it to true for GPU-direct writes"
+            else
+                pass "fs.weka.rdma_write_support=true"
+            fi
+        fi
+    fi
+
+    # gdscheck -p
+    if [[ -z $GDSCHECK ]]; then
+        warn "gdscheck not found" "Part of nvidia-gds ($CUDA_HOME/gds/tools/gdscheck)"
+    else
+        run gdscheck 120 "$GDSCHECK" -p
+        local g=$LOGDIR/gdscheck.log line
+        line=$(grep -iE '^\s*WekaFS\s*:' "$g" | head -1 | sed 's/^ *//')
+        if [[ $line == *": Supported"* ]]; then
+            pass "gdscheck: $line"
+        elif [[ -n $line ]]; then
+            fail "gdscheck: $line" "Usual causes: nvidia-fs loaded after the Weka client started (weka local restart), empty rdma_dev_addr_list, client in UDP mode, missing peer-memory"
+        else
+            warn "gdscheck output has no WekaFS line" "See $g"
+        fi
+        line=$(grep -iE '^\s*Userspace RDMA\s*:' "$g" | head -1 | sed 's/^ *//')
+        if [[ $line == *": Supported"* ]]; then pass "gdscheck: $line"
+        elif [[ -n $line ]]; then fail "gdscheck: $line" "Needs rdma_dev_addr_list, active RDMA NICs and nvidia_peermem/PeerDirect"
+        fi
+        line=$(grep -iE 'Mellanox PeerDirect\s*:' "$g" | head -1 | sed 's/^[ -]*//')
+        if [[ $line == *Enabled* ]]; then pass "gdscheck: $line"
+        elif [[ -n $line ]]; then fail "gdscheck: $line" "Load nvidia_peermem (requires DOCA/MLNX-OFED)"
+        fi
+        if grep -q 'Platform verification succeeded' "$g"; then
+            pass "gdscheck: platform verification succeeded"
+        elif grep -qi 'Platform verification error' "$g"; then
+            fail "gdscheck: platform verification error" "See $g"
+        fi
+    fi
+}
+
+check_weka() {
+    section "WekaFS"
+    if ! have weka; then
+        fail "weka CLI not found" "Install/mount the Weka client (see docs/weka-gds-setup.md)"
+    else
+        pass "weka CLI: $(weka version 2>/dev/null | awk '/^\*/{print $2; exit}')"
+        run weka-local-ps 30 weka local ps
+        if grep -q 'Running' "$LOGDIR/weka-local-ps.log"; then
+            pass "Weka client container(s) running"
+            [[ $VERBOSE -eq 1 ]] && sed 's/^/      /' "$LOGDIR/weka-local-ps.log"
+        else
+            fail "No running Weka container (weka local ps)" "weka local start; see $LOGDIR/weka-local-ps.log"
+        fi
+        run weka-local-resources 30 weka local resources
+        if grep -qi 'udp' "$LOGDIR/weka-local-resources.log"; then
+            fail "Weka client appears to be in UDP mode" "GDS needs the client in DPDK mode with RDMA-capable NICs: remount with -o net=<iface>"
+        else
+            info "Weka client network config saved to $LOGDIR/weka-local-resources.log (should list dedicated NIC(s), i.e. DPDK mode)"
+        fi
+    fi
+
+    if lsmod | grep -qE '^wekafs(io|gw) '; then
+        pass "Weka kernel driver loaded ($(lsmod | awk '/^wekafs/{printf "%s ", $1}'))"
+    else
+        fail "Weka kernel driver (wekafsio) not loaded"
+    fi
+
+    local mnts
+    mapfile -t mnts < <(awk '$3=="wekafs" {print $2}' /proc/mounts)
+    if [[ ${#mnts[@]} -eq 0 ]]; then
+        fail "No wekafs filesystems mounted" "mount -t wekafs -o net=<iface> <backend>/<fs> /mnt/weka (docs/weka-gds-setup.md)"
+        return
+    fi
+    detail "wekafs mounts: ${mnts[*]}"
+    [[ -z $WEKA_MOUNT ]] && WEKA_MOUNT=${mnts[0]}
+    local fst opts
+    fst=$(findmnt -n -o FSTYPE -T "$WEKA_MOUNT" 2>/dev/null)
+    if [[ $fst != wekafs ]]; then
+        fail "$WEKA_MOUNT is not on a wekafs mount (${fst:-missing})"
+        return
+    fi
+    opts=$(findmnt -n -o OPTIONS -T "$WEKA_MOUNT")
+    pass "Using $WEKA_MOUNT (wekafs)"
+    vdetail "mount options: $opts"
+    if [[ $opts == *net=udp* ]]; then
+        fail "$WEKA_MOUNT mounted with net=udp" "UDP mode cannot do GDS; remount with -o net=<rdma-capable-iface>"
+    fi
+
+    TESTDIR="$WEKA_MOUNT/.gdcheck-$(hostname -s)-$$"
+    if mkdir -p "$TESTDIR" 2>/dev/null && touch "$TESTDIR/.w" 2>/dev/null; then
+        pass "Test directory writable: $TESTDIR"
+    else
+        fail "Cannot write to $WEKA_MOUNT" "Check directory permissions / filesystem quota, or pass --weka-mount to a writable directory"
+        TESTDIR=""
+        return
+    fi
+    local avail need
+    avail=$(df -B1M --output=avail "$TESTDIR" | tail -1 | tr -d ' ')
+    need=$(numfmt --from=iec "$GDSIO_SIZE" 2>/dev/null)
+    need=$(( (need / 1048576) * (GDSIO_THREADS + 1) + 64 ))
+    if [[ -n $avail && $avail -lt $need ]]; then
+        warn "Only ${avail} MiB free on $WEKA_MOUNT; gdsio needs ~${need} MiB" "Use --size / --threads to shrink the test"
+    fi
+}
+
+nvfs_count() { # nvfs_count Reads|Writes
+    awk -v k="$1" '$1==k {for (i=1;i<=NF;i++) if ($i ~ /^n=/) {sub("n=", "", $i); print $i; exit}}' \
+        /proc/driver/nvidia-fs/stats 2>/dev/null
+}
+
+gdsio_tp() { grep -oE 'Throughput: [0-9.]+ [A-Za-z/]+' "$1" | tail -1 | cut -d' ' -f2-; }
+
+check_gds_functional() {
+    section "GDS functional test"
+    if [[ $RUN_FUNC -eq 0 ]]; then skip "Skipped (--no-func)"; return; fi
+    if [[ $HAVE_GPU -eq 0 ]]; then skip "No GPU"; return; fi
+    if [[ -z $GDSIO ]]; then skip "gdsio not available"; return; fi
+    if [[ -z $TESTDIR ]]; then skip "No writable WekaFS directory"; return; fi
+    if [[ ! -r $CUFILE_JSON ]] || ! python3 "$CUFILE_PY" strict "$CUFILE_JSON" "$LOGDIR/cufile-strict.json" "$LOGDIR" >/dev/null 2>&1; then
+        skip "Could not build a strict cufile.json from $CUFILE_JSON"
+        return
+    fi
+    export CUFILE_ENV_PATH_JSON="$LOGDIR/cufile-strict.json"
+    info "Using $CUFILE_ENV_PATH_JSON (allow_compat_mode=false, so any fallback to CPU I/O is an error)"
+
+    local ctl=/sys/module/nvidia_fs/parameters/rw_stats_enabled
+    if [[ -w $ctl ]]; then
+        RW_STATS_ORIG=$(cat "$ctl")
+        echo 1 >"$ctl"
+    fi
+    local r0 w0 r1 w1
+    r0=$(nvfs_count Reads)
+    w0=$(nvfs_count Writes)
+
+    local base=(-d "$GPU_ID" -x 0) rc tp ok=1
+    # 1. write with read-back verification
+    run gdsio-verify 300 "$GDSIO" -f "$TESTDIR/verify.dat" "${base[@]}" -w 1 -s 64M -i 1M -I 1 -V
+    rc=$?
+    if [[ $rc -eq 0 ]] && ! grep -qiE 'error|mismatch|fail' "$LOGDIR/gdsio-verify.log"; then
+        pass "GDS write + read-back verify (64 MiB) on GPU$GPU_ID"
+    else
+        ok=0
+        fail "GDS write/verify failed (rc=$rc)" "See $LOGDIR/gdsio-verify.log and $LOGDIR/cufile*.log"
+    fi
+    # 2. throughput, write then read (same file layout)
+    run gdsio-write 600 "$GDSIO" -D "$TESTDIR" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 1
+    rc=$?
+    tp=$(gdsio_tp "$LOGDIR/gdsio-write.log")
+    if [[ $rc -eq 0 && -n $tp ]]; then
+        pass "GDS write: $tp ($GDSIO_THREADS threads x $GDSIO_SIZE, io $GDSIO_IO)"
+    else
+        ok=0
+        fail "GDS write throughput test failed (rc=$rc)" "See $LOGDIR/gdsio-write.log"
+    fi
+    run gdsio-read 600 "$GDSIO" -D "$TESTDIR" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
+    rc=$?
+    tp=$(gdsio_tp "$LOGDIR/gdsio-read.log")
+    if [[ $rc -eq 0 && -n $tp ]]; then
+        pass "GDS read:  $tp"
+    else
+        ok=0
+        fail "GDS read throughput test failed (rc=$rc)" "See $LOGDIR/gdsio-read.log"
+    fi
+    # 3. CPU bounce-buffer baseline for comparison
+    run gdsio-read-cpu 600 "$GDSIO" -D "$TESTDIR" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
+    tp=$(gdsio_tp "$LOGDIR/gdsio-read-cpu.log")
+    [[ -n $tp ]] && info "Baseline read via CPU bounce buffer (-x 2): $tp"
+
+    r1=$(nvfs_count Reads)
+    w1=$(nvfs_count Writes)
+    if [[ -n $r0 && -n $r1 ]]; then
+        if ((r1 > r0 || w1 > w0)); then
+            pass "nvidia-fs counters moved (reads +$((r1 - r0)), writes +$((w1 - w0))): I/O took the GDS kernel path"
+        else
+            warn "nvidia-fs read/write counters did not change" "Either stats are disabled (rw_stats_enabled=0, run as root) or I/O bypassed nvidia-fs"
+        fi
+    fi
+    if grep -qiE 'compat' "$LOGDIR"/cufile*.log 2>/dev/null; then
+        warn "cufile log mentions compat mode" "$(grep -hiE 'compat' "$LOGDIR"/cufile*.log | head -1 | cut -c1-160)"
+    fi
+    [[ $ok -eq 1 ]] && GDS_FUNC=PASS || GDS_FUNC=FAIL
+    unset CUFILE_ENV_PATH_JSON
+}
+
+# ================================================================ summary ===
+
+sections_fail() { # sections_fail "sec1|sec2|..." -> count of FAILs in those sections
+    local r n=0 sec
+    for r in "${RESULTS[@]}"; do
+        IFS='|' read -r st sec _ <<<"$r"
+        [[ $st == FAIL && "|$1|" == *"|$sec|"* ]] && ((n++))
+    done
+    echo "$n"
+}
+
+verdict() { # verdict NAME FAILS FUNC
+    local name=$1 f=$2 func=$3
+    if [[ $f -gt 0 || $func == FAIL ]]; then
+        printf '  %s%s %-22s NOT WORKING%s (%d failing check(s))\n' "$C_R" "$S_FAIL" "$name" "$C_0" "$f"
+    elif [[ $func == PASS ]]; then
+        printf '  %s%s %-22s WORKING%s (functional test passed)\n' "$C_G" "$S_PASS" "$name" "$C_0"
+    else
+        printf '  %s%s %-22s UNVERIFIED%s (no failures, but no functional test ran)\n' "$C_Y" "$S_WARN" "$name" "$C_0"
+    fi
+}
+
+summary() {
+    section "Summary"
+    printf '  %s%d passed%s, %s%d failed%s, %s%d warnings%s, %d skipped\n' \
+        "$C_G" "$N_PASS" "$C_0" "$C_R" "$N_FAIL" "$C_0" "$C_Y" "$N_WARN" "$C_0" "$N_SKIP"
+    local r st sec msg hint
+    if [[ $N_FAIL -gt 0 || $N_WARN -gt 0 ]]; then
+        echo
+        for r in "${RESULTS[@]}"; do
+            IFS='|' read -r st sec msg hint <<<"$r"
+            [[ $st == FAIL ]] && printf '  %s%s%s [%s] %s\n' "$C_R" "$S_FAIL" "$C_0" "$sec" "$msg"
+        done
+        for r in "${RESULTS[@]}"; do
+            IFS='|' read -r st sec msg hint <<<"$r"
+            [[ $st == WARN ]] && printf '  %s%s%s [%s] %s\n' "$C_Y" "$S_WARN" "$C_0" "$sec" "$msg"
+        done
+    fi
+    echo
+    local common="Platform|GPU|RDMA|PCIe topology"
+    [[ $RUN_GDR -eq 1 ]] && verdict "GPUDirect RDMA" "$(sections_fail "$common|GPUDirect RDMA")" "$GDR_FUNC"
+    [[ $RUN_GDS -eq 1 ]] && verdict "GPUDirect Storage/Weka" "$(sections_fail "$common|GPUDirect Storage|WekaFS|GDS functional test")" "$GDS_FUNC"
+    echo
+    echo "  Logs: $LOGDIR"
+}
+
+# =================================================================== main ===
+printf '%sgdcheck - GPUDirect RDMA / Storage readiness%s  (%s)\n' "$C_B" "$C_0" "$(date -Is)"
+check_platform
+check_gpu
+check_rdma
+check_topology
+[[ $RUN_GDR -eq 1 ]] && check_gdr
+if [[ $RUN_GDS -eq 1 ]]; then
+    check_gds
+    check_weka
+    check_gds_functional
+fi
+summary
+
+[[ $N_FAIL -gt 0 ]] && exit 1
+exit 0
