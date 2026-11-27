@@ -22,6 +22,7 @@
 # services enabled), and --uninstall undoes exactly those, after showing a plan.
 
 set -euo pipefail
+shopt -s extglob   # @(a|b) patterns in [[ ]]
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
 PROG=${0##*/}
@@ -43,6 +44,8 @@ FORCE_DKMS=0
 ASSUME_YES=0
 DRY_RUN=0
 UNINSTALL=0
+DOCA_REPO_SET=0
+OFED_UTILS_VER="" FIX_DOCA_URL="" FIX_DOCA_REL=""
 STATE_DIR=/var/lib/gpu-direct-tests
 STATE=$STATE_DIR/install-state
 BACKUP_DIR=$STATE_DIR/backup
@@ -92,7 +95,7 @@ while [[ $# -gt 0 ]]; do
         --uninstall)        UNINSTALL=1; shift ;;
         --driver-branch)    DRIVER_BRANCH=$2; shift 2 ;;
         --cuda)             CUDA_VERSION=${2/./-}; shift 2 ;;
-        --doca-repo)        DOCA_REPO=$2; shift 2 ;;
+        --doca-repo)        DOCA_REPO=$2; DOCA_REPO_SET=1; shift 2 ;;
         --perftest-ref)     PERFTEST_REF=$2; shift 2 ;;
         --nccl-tests-ref)   NCCL_TESTS_REF=$2; shift 2 ;;
         --src-dir)          SRC_DIR=$2; shift 2 ;;
@@ -212,11 +215,11 @@ finish_recording() {
 # and OFED_DIAG_MSG to a human-readable explanation + fix.
 ofed_diagnose() {
     local f on loaded initrd
-    f=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1 || true)
+    f=$(ib_core_file)
     on=$(modinfo -k "$KVER" -F srcversion ib_core 2>/dev/null | head -1 || true)
     loaded=$(cat /sys/module/ib_core/srcversion 2>/dev/null || true)
     OFED_DIAG=ok OFED_DIAG_MSG=""
-    if [[ $f != */updates/* ]]; then
+    if [[ $f != */updates/* && $f != */extra/* ]]; then
         OFED_DIAG=missing
         OFED_DIAG_MSG="OFED's kernel modules aren't installed for kernel $KVER (ib_core on disk is the inbox one: ${f:-not found}), e.g. after a kernel upgrade. $(ofed_kmod_reason)"
     elif [[ -z $loaded ]]; then
@@ -238,6 +241,19 @@ ofed_diagnose() {
     fi
 }
 
+# ib_core module file for $KVER: what modprobe would load, or else an OFED copy on disk
+# (OFED installs under /lib/modules/<kver>/updates or extra) if the module index can't resolve it.
+ib_core_file() {
+    local f
+    f=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1 || true)
+    if [[ -z $f || $f != */updates/* ]]; then
+        local o
+        o=$(find "/lib/modules/$KVER/updates" "/lib/modules/$KVER/extra" -name 'ib_core.ko*' 2>/dev/null | head -1 || true)
+        [[ -n $o ]] && f=$o
+    fi
+    echo "$f"
+}
+
 # Newest DKMS build log of a module for $KVER. DKMS < 3.1 keeps it at <mod>/<ver>/build/make.log,
 # newer DKMS (DOCA-OFED pulls in >= 3.4) at <mod>/<ver>/<kver>/<arch>/log/make.log.
 dkms_log() {
@@ -246,6 +262,27 @@ dkms_log() {
     l=$(ls -t /var/lib/dkms/"$1"/*/"$KVER"/*/log/make.log /var/lib/dkms/"$1"/*/build/make.log 2>/dev/null | head -1 || true)
     echo "$l"
 }
+# DOCA repo dir (release) whose Packages has mlnx-ofed-kernel-dkms at exactly VERSION, or "".
+# Candidates: --doca-repo, the release doca-ofed came from, OFED 24.10.N -> DOCA 2.9.N (and
+# latest-2.9-LTS), then the default.
+find_doca_repo_for() {
+    local v=$1 c d cands=() seen=" "
+    [[ $DOCA_REPO_SET -eq 1 ]] && cands+=("$DOCA_REPO")
+    if pkg_installed doca-ofed; then d=$(pkg_version doca-ofed); cands+=("${d%%-*}"); fi
+    if [[ $v =~ ^24\.10\.OFED\.24\.10\.([0-9]+)\. ]]; then cands+=("2.9.${BASH_REMATCH[1]}" latest-2.9-LTS); fi
+    cands+=("$DOCA_REPO")
+    for c in "${cands[@]}"; do
+        [[ $seen == *" $c "* ]] && continue
+        seen+="$c "
+        if curl -fsSL --max-time 60 "https://linux.mellanox.com/public/repo/doca/$c/ubuntu$VERSION_ID/x86_64/Packages" 2>/dev/null \
+            | awk -v v="$v" '/^Package: / {p = $2} p == "mlnx-ofed-kernel-dkms" && /^Version: / && $2 == v {x = 1} END {exit !x}'; then
+            echo "$c"
+            return 0
+        fi
+    done
+    echo ""
+}
+
 # Why OFED's kernel modules aren't there for $KVER, with what to do about it.
 ofed_kmod_reason() {
     local st log other
@@ -517,7 +554,9 @@ if command -v ofed_info >/dev/null 2>&1; then
     have "OFED: $(ofed_info -s 2>/dev/null | tr -d ':')"
 elif pkg_installed doca-ofed || pkg_installed mlnx-ofed-kernel-dkms || [[ -d /usr/src/ofa_kernel ]]; then
     OFED_PRESENT=1
-    have "OFED: $(pkg_installed doca-ofed && echo "doca-ofed $(pkg_version doca-ofed)" || echo "mlnx-ofed-kernel $(pkg_version mlnx-ofed-kernel-dkms)")"
+    if pkg_installed doca-ofed; then have "OFED: doca-ofed $(pkg_version doca-ofed)"
+    elif pkg_installed mlnx-ofed-kernel-utils; then have "OFED: mlnx-ofed-kernel-utils $(pkg_version mlnx-ofed-kernel-utils)"
+    else have "OFED: kernel sources in /usr/src/ofa_kernel"; fi
 elif [[ $DO_OFED -eq 1 ]]; then
     OFED_PLANNED=1
     plan "Add DOCA apt repo ($DOCA_URL, pinned like the CUDA repo) and apt install doca-ofed (DKMS-builds mlx5/ib_core for $KVER; replaces inbox rdma-core)" do_ofed
@@ -625,7 +664,30 @@ if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
     case $OFED_DIAG in
         missing)
             warn "$OFED_DIAG_MSG"
-            plan "Build OFED's kernel modules for $KVER (dkms autoinstall), rebuild nvidia + nvidia-fs against them, update the initramfs (reboot afterwards)" do_ofed_kmods ;;
+            if dkms status mlnx-ofed-kernel 2>/dev/null | grep -q .; then
+                plan "Build OFED's kernel modules for $KVER (dkms autoinstall), rebuild nvidia + nvidia-fs against them, update the initramfs (reboot afterwards)" do_ofed_kmods
+            else
+                OFED_UTILS_VER=$(pkg_version mlnx-ofed-kernel-utils || true)
+                FIX_DOCA_REL="" FIX_DOCA_URL=""
+                if [[ -n $OFED_UTILS_VER ]] && repo_has_version mlnx-ofed-kernel-dkms "$OFED_UTILS_VER"; then
+                    repo_desc="from the already configured repo"
+                else
+                    FIX_DOCA_REL=$(find_doca_repo_for "${OFED_UTILS_VER:-none}")
+                    if [[ -z $FIX_DOCA_REL && -z $OFED_UTILS_VER ]]; then FIX_DOCA_REL=$DOCA_REPO; fi
+                    FIX_DOCA_URL=https://linux.mellanox.com/public/repo/doca/$FIX_DOCA_REL/ubuntu$VERSION_ID/x86_64/
+                    repo_desc="adding the DOCA $FIX_DOCA_REL apt repo ($FIX_DOCA_URL)"
+                fi
+                if [[ -n $OFED_UTILS_VER && -z $FIX_DOCA_REL && $repo_desc != *configured* ]]; then
+                    warn "No NVIDIA DOCA repo found with mlnx-ofed-kernel-dkms $OFED_UTILS_VER (your OFED userspace version), so the kernel part can't be added at the same version. Pass --doca-repo <release> if you know which DOCA release it came from, or reinstall OFED as a whole"
+                else
+                    d="Install OFED's kernel part as DKMS, $repo_desc: apt install mlnx-ofed-kernel-dkms${OFED_UTILS_VER:+=$OFED_UTILS_VER (same version as your OFED userspace)}"
+                    pre=$(installed_matching 'mlnx-ofed-kernel-modules*' | paste -sd' ' || true)
+                    [[ -n $pre ]] && d+=" replacing the prebuilt $pre"
+                    pkg_installed mlnx-ofed-kernel-dkms && d+=" (reinstall)"
+                    d+=", build it for $KVER, rebuild nvidia + nvidia-fs against it, update the initramfs (reboot afterwards)"
+                    plan "$d" do_ofed_kmod_pkg
+                fi
+            fi ;;
         initramfs)
             warn "$OFED_DIAG_MSG"
             plan "update-initramfs -u -k $KVER so OFED's ib_core/mlx5 load at boot instead of the inbox ones (reboot afterwards)" do_initramfs ;;
@@ -810,6 +872,9 @@ do_base() {
 }
 
 do_cuda_repo() {
+    # Record the pin before cuda-keyring is installed: the package may create the same file,
+    # and its copy must not be taken for an original to restore on --uninstall.
+    track_file /etc/apt/preferences.d/cuda-repository-pin-600
     if ! pkg_installed cuda-keyring; then
         local tmp; tmp=$(mktemp -d)
         curl -fsSL -o "$tmp/cuda-keyring.deb" "$CUDA_REPO/cuda-keyring_1.1-1_all.deb"
@@ -821,24 +886,29 @@ do_cuda_repo() {
     APT_UPDATED=0
 }
 
-do_ofed() {
-    curl -fsSI "$DOCA_URL" >/dev/null || die "DOCA repo not found: $DOCA_URL (see --doca-repo)"
+add_doca_repo() {  # add_doca_repo URL [LIST_FILE] [KEYRING]
+    local url=$1 list=${2:-/etc/apt/sources.list.d/doca.list}
+    curl -fsSI "$url" >/dev/null || die "DOCA repo not found: $url (see --doca-repo)"
     # DOCA >= 3.3 repos are signed with a key shipped in the repo (doca_keyring.gpg);
     # older ones (e.g. latest-3.2-LTS) with the 2014 Mellanox key.
-    local kr=/usr/share/keyrings/doca-archive-keyring.gpg tmp
+    local kr=${3:-/usr/share/keyrings/doca-archive-keyring.gpg} tmp
     tmp=$(mktemp)
     track_file "$kr"
-    if curl -fsSL -o "$tmp" "${DOCA_URL}doca_keyring.gpg"; then
+    if curl -fsSL -o "$tmp" "${url}doca_keyring.gpg"; then
         if grep -q 'BEGIN PGP' "$tmp"; then gpg --dearmor --yes -o "$kr" "$tmp"; else install -m 644 "$tmp" "$kr"; fi
     else
         curl -fsSL https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub | gpg --dearmor --yes -o "$kr"
     fi
     rm -f "$tmp"
-    echo "deb [signed-by=/usr/share/keyrings/doca-archive-keyring.gpg] $DOCA_URL ./" | write_file /etc/apt/sources.list.d/doca.list
+    echo "deb [signed-by=$kr] $url ./" | write_file "$list"
     # The CUDA repo pin (600) would otherwise make its older copies of shared packages
     # (e.g. mft) beat DOCA's; equal priority lets the higher version win.
     printf 'Package: *\nPin: origin linux.mellanox.com\nPin-Priority: 600\n' | write_file /etc/apt/preferences.d/doca-repository-pin-600
     APT_UPDATED=0; apt_update
+}
+
+do_ofed() {
+    add_doca_repo "$DOCA_URL"
     apt_install doca-ofed \
         || die "doca-ofed install failed (see apt output above). A DKMS build error usually means kernel $KVER isn't in this DOCA release's support matrix (logs under /var/lib/dkms/); a 'Hash Sum mismatch' is a repo-side problem: retry later or pick another --doca-repo"
     hold doca-ofed mlnx-ofed-kernel-dkms mlnx-ofed-kernel-utils
@@ -855,10 +925,38 @@ do_initramfs() {
     NEED_REBOOT=1
 }
 
+# OFED's kernel part missing / not DKMS: install mlnx-ofed-kernel-dkms at the version of the
+# installed OFED userspace (never mix versions), from a DOCA repo (added if none configured).
+do_ofed_kmod_pkg() {
+    if [[ -n $FIX_DOCA_URL ]]; then
+        # Own list/keyring names: don't touch a DOCA repo that is already configured
+        add_doca_repo "$FIX_DOCA_URL" "/etc/apt/sources.list.d/doca-$FIX_DOCA_REL.list" "/usr/share/keyrings/doca-$FIX_DOCA_REL-archive-keyring.gpg"
+    else
+        apt_update
+    fi
+    local v=$OFED_UTILS_VER
+    if [[ -n $v ]]; then
+        repo_has_version mlnx-ofed-kernel-dkms "$v" \
+            || die "mlnx-ofed-kernel-dkms $v (matching your installed OFED userspace) isn't available from the configured repos. Not installing a different version: pass --doca-repo <release> for the DOCA release your OFED came from"
+        apt_install --allow-downgrades --reinstall "mlnx-ofed-kernel-dkms=$v"
+    else
+        apt_install --reinstall mlnx-ofed-kernel-dkms
+    fi
+    hold mlnx-ofed-kernel-dkms
+    [[ $(ib_core_file) == */@(updates|extra)/* ]] || dkms autoinstall -k "$KVER" || true
+    if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
+        local log; log=$(dkms_log mlnx-ofed-kernel)
+        [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
+        die "OFED's ib_core still isn't built for $KVER. $(ofed_kmod_reason)"
+    fi
+    do_dkms_rebuild
+    do_initramfs
+}
+
 do_ofed_kmods() {
     local out=/var/log/gpu-direct-tests-dkms-$KVER.log
     dkms autoinstall -k "$KVER" >"$out" 2>&1 || warn "dkms autoinstall reported errors (output: $out)"
-    if [[ $(modinfo -k "$KVER" -F filename ib_core 2>/dev/null) != */updates/* ]]; then
+    if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
         local log; log=$(dkms_log mlnx-ofed-kernel)
         tail -15 "$out" | sed 's/^/      /'
         [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
