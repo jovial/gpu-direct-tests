@@ -149,7 +149,7 @@ perftest_has_cuda() { grep -q -- '--use_cuda' <<<"$(perftest_help "$1")"; }
 #   HOLD <pkg>                    apt-mark hold added by the run
 #   FILE_NEW <path>               file created; FILE_REPLACED <path>: original saved under $BACKUP_DIR
 #   FILE_SUM <path> <sum>         what the run left in the file (later edits by hand are kept)
-#   SERVICE_ENABLED <unit>  DIR_NEW <dir>  DKMS_REBUILT
+#   SERVICE_ENABLED <unit>  DIR_NEW <dir>  DKMS_REBUILT  INITRAMFS_UPDATED <kver>
 record() { mkdir -p "$STATE_DIR"; printf '%s\n' "$*" >>"$STATE"; }
 TOUCHED=()
 file_sum() {
@@ -203,6 +203,41 @@ finish_recording() {
     SNAP_DIR=""
 }
 
+# ------------------------------------------------- OFED kernel stack state ---
+# nvidia_peermem built against OFED needs OFED's ib_core (the only one exporting
+# ib_register_peer_memory_client) to be the one loaded. Sets OFED_DIAG to:
+#   ok | notloaded (ib_core not loaded yet: fine) | missing (no OFED ib_core on disk for $KVER)
+#   initramfs (inbox ib_core loaded early from the initramfs) | stale (inbox ib_core still loaded
+#   since before OFED was installed) | nosym (OFED ib_core loaded but no peer-memory API)
+# and OFED_DIAG_MSG to a human-readable explanation + fix.
+ofed_diagnose() {
+    local f on loaded initrd
+    f=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1 || true)
+    on=$(modinfo -k "$KVER" -F srcversion ib_core 2>/dev/null | head -1 || true)
+    loaded=$(cat /sys/module/ib_core/srcversion 2>/dev/null || true)
+    OFED_DIAG=ok OFED_DIAG_MSG=""
+    if [[ $f != */updates/* ]]; then
+        OFED_DIAG=missing
+        OFED_DIAG_MSG="OFED's kernel modules aren't installed for kernel $KVER (ib_core on disk is the inbox one: ${f:-not found}), e.g. after a kernel upgrade. Fix: dkms autoinstall -k $KVER, rebuild nvidia/nvidia-fs against it, update-initramfs, reboot. If the OFED build fails, $KVER isn't in this DOCA release's support matrix"
+    elif [[ -z $loaded ]]; then
+        OFED_DIAG=notloaded
+    elif [[ $loaded != "$on" ]]; then
+        initrd=/boot/initrd.img-$KVER
+        if [[ -r $initrd ]] && command -v lsinitramfs >/dev/null 2>&1 \
+            && lsinitramfs "$initrd" 2>/dev/null | grep -qE 'kernel/drivers/infiniband/core/ib_core\.ko' \
+            && ! lsinitramfs "$initrd" 2>/dev/null | grep -qE 'updates/dkms/ib_core\.ko'; then
+            OFED_DIAG=initramfs
+            OFED_DIAG_MSG="The loaded ib_core is the inbox one, loaded early from the initramfs ($initrd has the inbox ib_core/mlx5, not OFED's). Fix: update-initramfs -u -k $KVER, then reboot"
+        else
+            OFED_DIAG=stale
+            OFED_DIAG_MSG="The loaded ib_core is the inbox one, still loaded from before OFED was installed (on disk: $f). Fix: reboot. (/etc/init.d/openibd restart also reloads the RDMA stack, but takes every mlx5 interface down: that drops the Weka client and any ssh session over those NICs)"
+        fi
+    elif ! grep -q ' ib_register_peer_memory_client' /proc/kallsyms 2>/dev/null; then
+        OFED_DIAG=nosym
+        OFED_DIAG_MSG="OFED's ib_core is loaded but doesn't export ib_register_peer_memory_client: this OFED build has no peer-memory support. Use DMA-BUF (open GPU modules) or a DOCA-OFED/MLNX_OFED build with peer memory"
+    fi
+}
+
 # Plan: parallel arrays of description / function to run
 PLAN_DESC=() PLAN_FN=() HAVE=()
 plan() { PLAN_DESC+=("$1"); PLAN_FN+=("$2"); }
@@ -242,7 +277,7 @@ do_uninstall() {
     local t a b c p f cur rec d
     # The first record for a package/file is its state before any run of this script.
     declare -A ORIG=() FKIND=() FSUM=() HELD=() SVC=() DIRS=()
-    local dkms_rebuilt=0 forder=()
+    local dkms_rebuilt=0 initramfs=0 forder=()
     while read -r t a b c; do
         case $t in
             PKG_NEW)                 [[ -v "ORIG[$a]" ]] || ORIG[$a]=NONE ;;
@@ -253,6 +288,7 @@ do_uninstall() {
             SERVICE_ENABLED)         SVC[$a]=1 ;;
             DIR_NEW)                 DIRS[$a]=1 ;;
             DKMS_REBUILT)            dkms_rebuilt=1 ;;
+            INITRAMFS_UPDATED)       initramfs=1 ;;
         esac
     done <"$STATE"
     : "$c"
@@ -290,6 +326,7 @@ do_uninstall() {
     [[ ${#restore[@]} -gt 0 ]]      && { n=$((n + 1)); echo "    $n. Return ${#restore[@]} package(s) it upgraded/removed to their previous version:"; list_block "${restore[@]}"; }
     [[ $dkms_rebuilt -eq 1 ]]       && { n=$((n + 1)); echo "    $n. Rebuild the remaining nvidia / nvidia-fs DKMS modules (they were rebuilt against OFED)"; }
     [[ $grub -eq 1 ]]               && { n=$((n + 1)); echo "    $n. update-grub (kernel cmdline change removed)"; }
+    [[ $initramfs -eq 1 ]]          && { n=$((n + 1)); echo "    $n. update-initramfs -u -k $KVER (so the initramfs no longer has OFED's modules)"; }
     [[ ${#dirs[@]} -gt 0 ]]         && { n=$((n + 1)); echo "    $n. Delete the source/build directory it created:"; list_block "${dirs[@]}"; }
     if [[ ${#keepfiles[@]} -gt 0 ]]; then
         echo "  ${Y}Kept${N} (changed by hand after this script wrote them; remove or restore yourself):"
@@ -378,6 +415,7 @@ do_uninstall() {
         done
     fi
     [[ $grub -eq 1 ]] && update-grub
+    if [[ $initramfs -eq 1 ]] && command -v update-initramfs >/dev/null; then update-initramfs -u -k "$KVER"; fi
     for d in "${dirs[@]}"; do rm -rf -- "$d"; done
     trap - ERR
 
@@ -542,6 +580,22 @@ if [[ $NEED_CUDA_REPO -eq 1 ]]; then
         PLAN_DESC=("${PLAN_DESC[@]:0:at}" "Add NVIDIA CUDA apt repo (cuda-keyring) + pin file /etc/apt/preferences.d/cuda-repository-pin-600" "${PLAN_DESC[@]:at}")
         PLAN_FN=("${PLAN_FN[@]:0:at}" do_cuda_repo "${PLAN_FN[@]:at}")
     fi
+fi
+
+# ---- OFED installed but nvidia_peermem not loaded: is the loaded RDMA stack OFED's?
+if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
+    ofed_diagnose
+    case $OFED_DIAG in
+        missing)
+            warn "$OFED_DIAG_MSG"
+            plan "Build OFED's kernel modules for $KVER (dkms autoinstall), rebuild nvidia + nvidia-fs against them, update the initramfs (reboot afterwards)" do_ofed_kmods ;;
+        initramfs)
+            warn "$OFED_DIAG_MSG"
+            plan "update-initramfs -u -k $KVER so OFED's ib_core/mlx5 load at boot instead of the inbox ones (reboot afterwards)" do_initramfs ;;
+        stale|nosym)
+            warn "nvidia_peermem can't load yet: $OFED_DIAG_MSG" ;;
+        notloaded|ok) ;;
+    esac
 fi
 
 # ---- DKMS rebuild against OFED
@@ -753,6 +807,23 @@ do_ofed() {
     hold doca-ofed mlnx-ofed-kernel-dkms mlnx-ofed-kernel-utils
     NEED_REBOOT=1
     info "doca-ofed $(pkg_version doca-ofed)"
+    # So the first boot loads OFED's ib_core/mlx5 rather than inbox copies from the old initramfs
+    do_initramfs
+}
+
+do_initramfs() {
+    command -v update-initramfs >/dev/null || { warn "update-initramfs not found: regenerate the initramfs for $KVER yourself"; return 0; }
+    update-initramfs -u -k "$KVER"
+    record "INITRAMFS_UPDATED $KVER"
+    NEED_REBOOT=1
+}
+
+do_ofed_kmods() {
+    dkms autoinstall -k "$KVER" || warn "dkms autoinstall reported errors (see /var/lib/dkms/*/build/make.log)"
+    [[ $(modinfo -k "$KVER" -F filename ib_core 2>/dev/null) == */updates/* ]] \
+        || die "OFED's ib_core still isn't installed for $KVER: is the kernel in DOCA $DOCA_REPO's support matrix? Check: dkms status; /var/lib/dkms/mlnx-ofed-kernel/*/build/make.log"
+    do_dkms_rebuild
+    do_initramfs
 }
 
 do_rdma() {
@@ -908,7 +979,13 @@ for m in nvidia "${MODS[@]}"; do
     if modprobe "$m" 2>/dev/null; then
         ok "$m loaded"
     else
-        warn "$m did not load now ($(modprobe "$m" 2>&1 | tail -1 || true)); expected until reboot if the driver/OFED was just installed"
+        msg=$(modprobe "$m" 2>&1 | tail -1 || true)
+        if [[ $m == nvidia_peermem && $NEED_REBOOT -eq 0 ]]; then
+            ofed_diagnose
+            warn "nvidia_peermem did not load ($msg)${OFED_DIAG_MSG:+: $OFED_DIAG_MSG}"
+        else
+            warn "$m did not load now ($msg); expected until reboot if the driver/OFED was just installed"
+        fi
     fi
 done
 if [[ -r /proc/driver/nvidia-fs/stats ]]; then grep -i 'peerdirect' /proc/driver/nvidia-fs/stats | sed 's/^/    /' || true; fi
