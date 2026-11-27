@@ -214,21 +214,50 @@ fi
 
 # ---- 3. NVIDIA driver
 DRIVER_PLANNED=0
-DRV_DKMS=$(installed_matching 'nvidia-dkms-*' | head -1)
-mapfile -t PREBUILT < <(installed_matching 'linux-modules-nvidia-*')
-if [[ ${#PREBUILT[@]} -gt 0 ]]; then
-    warn "Ubuntu prebuilt NVIDIA modules installed (${PREBUILT[*]}): built against inbox ib_core, so nvidia_peermem won't work with OFED. Not changed by this script. Switch to the DKMS build first (apt install nvidia-dkms-<ver>-server-open for the same <ver>), then remove the prebuilt package; purging first can remove the driver metapackage"
+# How the nvidia kernel module for this kernel was built decides whether nvidia_peermem can use
+# OFED's peer-memory API: DKMS builds can be rebuilt against OFED; Ubuntu's prebuilt
+# linux-modules-nvidia-* and .run installs without --dkms can't be rebuilt by this script.
+DRV_KO=$(modinfo -k "$KVER" -F filename nvidia 2>/dev/null | head -1 || true)
+DRV_KO_PKG=""
+[[ -n $DRV_KO ]] && DRV_KO_PKG=$(dpkg -S "$DRV_KO" 2>/dev/null | head -1 | cut -d: -f1 || true)
+DRV_VER=$(modinfo -k "$KVER" -F version nvidia 2>/dev/null | head -1 || true)
+DRV_LIC=$(modinfo -k "$KVER" -F license nvidia 2>/dev/null | head -1 || true)
+DRV_KIND=""   # "open" or "proprietary"
+[[ -n $DRV_LIC ]] && { [[ $DRV_LIC == *MIT* ]] && DRV_KIND=open || DRV_KIND=proprietary; }
+DRV_DKMS=""
+if dkms status nvidia 2>/dev/null | grep -q "$KVER" || [[ $DRV_KO == */updates/dkms/* ]]; then
+    DRV_DKMS=$(installed_matching 'nvidia-dkms-*' | head -1 || true)
+    DRV_DKMS=${DRV_DKMS:-nvidia DKMS module}
 fi
-if [[ -n $DRV_DKMS && $DRV_DKMS != *open* ]]; then
-    have "NVIDIA driver $DRV_DKMS $(pkg_version "$DRV_DKMS")"
-    warn "$DRV_DKMS uses the proprietary kernel modules: DMA-BUF needs the open ones. Not changed by this script"
-elif [[ -n $DRV_DKMS ]]; then
-    have "NVIDIA driver $DRV_DKMS $(pkg_version "$DRV_DKMS") (open, DKMS)"
-elif [[ ${#PREBUILT[@]} -gt 0 ]]; then
-    have "NVIDIA driver from Ubuntu prebuilt modules (${PREBUILT[*]})"
-elif [[ -r /proc/driver/nvidia/version ]] || command -v nvidia-smi >/dev/null 2>&1; then
-    have "NVIDIA driver (not from apt: $(head -1 /proc/driver/nvidia/version 2>/dev/null | sed 's/  */ /g'))"
-    warn "Driver not installed from a DKMS package: rebuild it yourself after installing OFED so nvidia_peermem builds against it"
+mapfile -t PREBUILT < <(installed_matching 'linux-modules-nvidia-*')
+PEERMEM_OK=0
+[[ -d /sys/module/nvidia_peermem ]] && PEERMEM_OK=1
+OFED_ANY=$(( OFED_PRESENT || OFED_PLANNED ))
+
+if [[ -n $DRV_DKMS ]]; then
+    have "NVIDIA driver ${DRV_VER:-?} ($DRV_DKMS, DKMS-built${DRV_KIND:+, $DRV_KIND modules})"
+    [[ $DRV_KIND == proprietary ]] && warn "Proprietary NVIDIA kernel modules: DMA-BUF needs the open ones (nvidia_peermem still works). Not changed by this script"
+elif [[ -n $DRV_KO || -r /proc/driver/nvidia/version ]] || command -v nvidia-smi >/dev/null 2>&1; then
+    if [[ $DRV_KO_PKG == linux-modules-nvidia-* || ${#PREBUILT[@]} -gt 0 ]]; then
+        src="Ubuntu prebuilt modules (${DRV_KO_PKG:-${PREBUILT[*]}})"
+        fix="Switch to the DKMS build of the same branch first (apt install nvidia-dkms-<branch>-server-open), then remove the linux-modules-nvidia-* package; purging first can remove the driver metapackage"
+    elif [[ -n $DRV_KO_PKG ]]; then
+        src="package $DRV_KO_PKG, not DKMS"
+        fix="Reinstall that package after OFED so its modules are rebuilt against OFED"
+    else
+        src="not from a package: probably NVIDIA's .run installer (${DRV_KO:-module file not found for $KVER})"
+        fix="Re-run the same .run installer after OFED is installed (with --dkms so kernel updates rebuild it), or uninstall it (nvidia-uninstall) and let this script install the packaged DKMS driver"
+    fi
+    have "NVIDIA driver ${DRV_VER:-$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version 2>/dev/null)} from $src${DRV_KIND:+, $DRV_KIND modules}"
+    if [[ $OFED_ANY -eq 0 ]]; then
+        :   # no OFED: nvidia_peermem isn't usable anyway, DMA-BUF doesn't care how the driver was built
+    elif [[ $PEERMEM_OK -eq 1 && $OFED_PLANNED -eq 0 ]]; then
+        have "nvidia_peermem loaded (works with this driver build)"
+    elif [[ $OFED_PLANNED -eq 1 ]]; then
+        warn "The driver ($src) is not DKMS-built, so this script can't rebuild it against the OFED it is about to install, and nvidia_peermem will fail with 'Invalid argument'. $fix"
+    else
+        warn "nvidia_peermem isn't loaded and the driver ($src) is not DKMS-built. If 'modprobe nvidia_peermem' fails with 'Invalid argument', it was built before/without OFED. $fix"
+    fi
 elif [[ $DO_DRIVER -eq 1 ]]; then
     DRIVER_PLANNED=1
     if (( DRIVER_BRANCH >= 590 )); then
