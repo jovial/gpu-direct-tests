@@ -45,7 +45,7 @@ ASSUME_YES=0
 DRY_RUN=0
 UNINSTALL=0
 DOCA_REPO_SET=0
-OFED_UTILS_VER="" FIX_DOCA_URL="" FIX_DOCA_REL=""
+OFED_UTILS_VER="" FIX_DOCA_URL="" FIX_DOCA_REL="" FIND_REPORT=()
 STATE_DIR=/var/lib/gpu-direct-tests
 STATE=$STATE_DIR/install-state
 BACKUP_DIR=$STATE_DIR/backup
@@ -132,6 +132,15 @@ WARNINGS=()
 NEED_REBOOT=0
 
 apt_install() { apt-get install -y --no-install-recommends "$@"; }
+# curl for the NVIDIA/DOCA downloads. If no proxy is set in the environment (sudo drops it by
+# default), use apt's Acquire::https/http::Proxy so it works wherever apt-get works.
+APT_PROXY=""
+if [[ -z ${https_proxy:-}${HTTPS_PROXY:-} ]] && command -v apt-config >/dev/null; then
+    eval "$(apt-config shell APT_PROXY Acquire::https::Proxy 2>/dev/null || true)"
+    [[ -z $APT_PROXY ]] && eval "$(apt-config shell APT_PROXY Acquire::http::Proxy 2>/dev/null || true)"
+    [[ $APT_PROXY == DIRECT ]] && APT_PROXY=""
+fi
+dl() { if [[ -n $APT_PROXY ]]; then curl --proxy "$APT_PROXY" "$@"; else curl "$@"; fi; }
 # db:Status-Status is "installed" whether or not the package is held (Status would say "hold ok installed")
 pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]; }
 pkg_version() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null; }
@@ -266,7 +275,8 @@ dkms_log() {
 # Candidates: --doca-repo, the release doca-ofed came from, OFED 24.10.N -> DOCA 2.9.N (and
 # latest-2.9-LTS), then the default.
 find_doca_repo_for() {
-    local v=$1 c d cands=() seen=" "
+    local v=$1 c d url pk have cands=() seen=" "
+    FIX_DOCA_REL="" FIND_REPORT=()
     [[ $DOCA_REPO_SET -eq 1 ]] && cands+=("$DOCA_REPO")
     if pkg_installed doca-ofed; then d=$(pkg_version doca-ofed); cands+=("${d%%-*}"); fi
     if [[ $v =~ ^24\.10\.OFED\.24\.10\.([0-9]+)\. ]]; then cands+=("2.9.${BASH_REMATCH[1]}" latest-2.9-LTS); fi
@@ -274,13 +284,18 @@ find_doca_repo_for() {
     for c in "${cands[@]}"; do
         [[ $seen == *" $c "* ]] && continue
         seen+="$c "
-        if curl -fsSL --max-time 60 "https://linux.mellanox.com/public/repo/doca/$c/ubuntu$VERSION_ID/x86_64/Packages" 2>/dev/null \
-            | awk -v v="$v" '/^Package: / {p = $2} p == "mlnx-ofed-kernel-dkms" && /^Version: / && $2 == v {x = 1} END {exit !x}'; then
-            echo "$c"
+        url="https://linux.mellanox.com/public/repo/doca/$c/ubuntu$VERSION_ID/x86_64/Packages"
+        if ! pk=$(dl -fsSL --max-time 120 "$url" 2>&1); then
+            FIND_REPORT+=("doca/$c: download failed: $(tail -1 <<<"$pk")")
+            continue
+        fi
+        have=$(awk '/^Package: / {p = $2} p == "mlnx-ofed-kernel-dkms" && /^Version: / {print $2}' <<<"$pk" | paste -sd' ')
+        if grep -qxF -- "$v" <<<"${have// /$'\n'}"; then
+            FIX_DOCA_REL=$c
             return 0
         fi
+        FIND_REPORT+=("doca/$c: has mlnx-ofed-kernel-dkms ${have:-(none)}")
     done
-    echo ""
 }
 
 # Why OFED's kernel modules aren't there for $KVER, with what to do about it.
@@ -672,13 +687,13 @@ if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
                 if [[ -n $OFED_UTILS_VER ]] && repo_has_version mlnx-ofed-kernel-dkms "$OFED_UTILS_VER"; then
                     repo_desc="from the already configured repo"
                 else
-                    FIX_DOCA_REL=$(find_doca_repo_for "${OFED_UTILS_VER:-none}")
+                    find_doca_repo_for "${OFED_UTILS_VER:-none}"
                     if [[ -z $FIX_DOCA_REL && -z $OFED_UTILS_VER ]]; then FIX_DOCA_REL=$DOCA_REPO; fi
                     FIX_DOCA_URL=https://linux.mellanox.com/public/repo/doca/$FIX_DOCA_REL/ubuntu$VERSION_ID/x86_64/
                     repo_desc="adding the DOCA $FIX_DOCA_REL apt repo ($FIX_DOCA_URL)"
                 fi
                 if [[ -n $OFED_UTILS_VER && -z $FIX_DOCA_REL && $repo_desc != *configured* ]]; then
-                    warn "No NVIDIA DOCA repo found with mlnx-ofed-kernel-dkms $OFED_UTILS_VER (your OFED userspace version), so the kernel part can't be added at the same version. Pass --doca-repo <release> if you know which DOCA release it came from, or reinstall OFED as a whole"
+                    warn "No NVIDIA DOCA repo found with mlnx-ofed-kernel-dkms $OFED_UTILS_VER (your installed mlnx-ofed-kernel-utils version), so the kernel part can't be added at the same version. Tried: $(printf '%s; ' "${FIND_REPORT[@]}")${APT_PROXY:+(via apt proxy $APT_PROXY) }Pass --doca-repo <release> if you know which DOCA release your OFED came from"
                 else
                     d="Install OFED's kernel part as DKMS, $repo_desc: apt install mlnx-ofed-kernel-dkms${OFED_UTILS_VER:+=$OFED_UTILS_VER (same version as your OFED userspace)}"
                     pre=$(installed_matching 'mlnx-ofed-kernel-modules*' | paste -sd' ' || true)
@@ -877,27 +892,27 @@ do_cuda_repo() {
     track_file /etc/apt/preferences.d/cuda-repository-pin-600
     if ! pkg_installed cuda-keyring; then
         local tmp; tmp=$(mktemp -d)
-        curl -fsSL -o "$tmp/cuda-keyring.deb" "$CUDA_REPO/cuda-keyring_1.1-1_all.deb"
+        dl -fsSL -o "$tmp/cuda-keyring.deb" "$CUDA_REPO/cuda-keyring_1.1-1_all.deb"
         dpkg -i "$tmp/cuda-keyring.deb"
         rm -rf "$tmp"
     fi
     # Prefer NVIDIA's repo over Ubuntu's for driver/CUDA packages (NVIDIA's standard pin file)
-    curl -fsSL "$CUDA_REPO/cuda-ubuntu$UBU.pin" | write_file /etc/apt/preferences.d/cuda-repository-pin-600
+    dl -fsSL "$CUDA_REPO/cuda-ubuntu$UBU.pin" | write_file /etc/apt/preferences.d/cuda-repository-pin-600
     APT_UPDATED=0
 }
 
 add_doca_repo() {  # add_doca_repo URL [LIST_FILE] [KEYRING]
     local url=$1 list=${2:-/etc/apt/sources.list.d/doca.list}
-    curl -fsSI "$url" >/dev/null || die "DOCA repo not found: $url (see --doca-repo)"
+    dl -fsSI "$url" >/dev/null || die "DOCA repo not found: $url (see --doca-repo)"
     # DOCA >= 3.3 repos are signed with a key shipped in the repo (doca_keyring.gpg);
     # older ones (e.g. latest-3.2-LTS) with the 2014 Mellanox key.
     local kr=${3:-/usr/share/keyrings/doca-archive-keyring.gpg} tmp
     tmp=$(mktemp)
     track_file "$kr"
-    if curl -fsSL -o "$tmp" "${url}doca_keyring.gpg"; then
+    if dl -fsSL -o "$tmp" "${url}doca_keyring.gpg"; then
         if grep -q 'BEGIN PGP' "$tmp"; then gpg --dearmor --yes -o "$kr" "$tmp"; else install -m 644 "$tmp" "$kr"; fi
     else
-        curl -fsSL https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub | gpg --dearmor --yes -o "$kr"
+        dl -fsSL https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub | gpg --dearmor --yes -o "$kr"
     fi
     rm -f "$tmp"
     echo "deb [signed-by=$kr] $url ./" | write_file "$list"
