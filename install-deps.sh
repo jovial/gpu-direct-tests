@@ -302,7 +302,10 @@ find_doca_repo_for() {
 ofed_kmod_reason() {
     local st log other
     st=$(dkms status mlnx-ofed-kernel 2>/dev/null || true)
-    if [[ -z $st ]]; then
+    log=$(dkms_log mlnx-ofed-kernel)
+    if [[ -n $st && -n $log ]] && ! grep -q "$KVER.*installed" <<<"$st"; then
+        echo "The DKMS build of mlnx-ofed-kernel for $KVER failed: this OFED release most likely doesn't support kernel $KVER. Log: $log"
+    elif [[ -z $st ]]; then
         # shellcheck disable=SC2012  # fixed-format paths
         other=$(ls -d /lib/modules/*/updates/dkms/ib_core.ko* 2>/dev/null | cut -d/ -f4 | sort -u | paste -sd' ' || true)
         local pre utils built
@@ -968,17 +971,25 @@ do_ofed_kmod_pkg() {
     if [[ -n $v ]]; then
         repo_has_version mlnx-ofed-kernel-dkms "$v" \
             || die "mlnx-ofed-kernel-dkms $v (matching your installed OFED userspace) isn't available from the configured repos. Not installing a different version: pass --doca-repo <release> for the DOCA release your OFED came from"
-        apt_install --allow-downgrades --reinstall "mlnx-ofed-kernel-dkms=$v"
+        apt_install --allow-downgrades --reinstall "mlnx-ofed-kernel-dkms=$v" || true   # a failed build is reported below
     else
-        apt_install --reinstall mlnx-ofed-kernel-dkms
+        apt_install --reinstall mlnx-ofed-kernel-dkms || true
     fi
     hold mlnx-ofed-kernel-dkms
     [[ $(ib_core_file) == */@(updates|extra)/* ]] || dkms autoinstall -k "$KVER" || true
     if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
         local log; log=$(dkms_log mlnx-ofed-kernel)
         [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
-        die "OFED's ib_core still isn't built for $KVER. $(ofed_kmod_reason)"
+        die "OFED's ib_core still isn't built for $KVER. $(ofed_kmod_reason) The half-configured mlnx-ofed-kernel-dkms package is recorded: 'install-deps.sh --uninstall' removes it again. Alternatives: boot a kernel this OFED supports${OFED_BUILT_FOR:+ (e.g. $OFED_BUILT_FOR, which it was built for)}, or move to a newer DOCA-OFED"
     fi
+    # The DKMS postinst builds for every kernel with headers installed. If one of them fails (an older
+    # OFED vs. a newer kernel), dpkg leaves the package half-configured and apt keeps erroring.
+    if ! pkg_installed mlnx-ofed-kernel-dkms; then
+        local bad
+        bad=$(dkms status mlnx-ofed-kernel 2>/dev/null | grep -v ': installed' | sed -nE 's|^[^,]+, ([^,]+),.*|\1|p' | paste -sd' ' || true)
+        warn "OFED's modules were built for $KVER, but the build failed for other installed kernel(s): ${bad:-see dkms status}. dpkg marks mlnx-ofed-kernel-dkms half-configured, so apt reports errors until that's fixed: if you don't boot those kernels, remove their headers (apt purge linux-headers-<kernel>) and run 'dpkg --configure -a'; otherwise move to a DOCA-OFED that supports them"
+    fi
+    warn "OFED ${OFED_UTILS_VER%%.OFED*} is now built for $KVER only as far as newer kernels allow: a kernel update it doesn't support (e.g. OFED 24.10 doesn't build for Ubuntu 6.8.0-151) leaves the NIC on inbox drivers after reboot. Hold the kernel (apt-mark hold linux-generic linux-image-generic linux-headers-generic, or the -hwe-24.04 variants) until you've moved to a DOCA-OFED that supports the newer kernel"
     do_dkms_rebuild
     do_initramfs
 }
