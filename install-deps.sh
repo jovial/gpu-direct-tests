@@ -45,7 +45,7 @@ ASSUME_YES=0
 DRY_RUN=0
 UNINSTALL=0
 DOCA_REPO_SET=0
-OFED_UTILS_VER="" FIX_DOCA_URL="" FIX_DOCA_REL="" FIND_REPORT=()
+OFED_UTILS_VER="" OFED_BUILT_FOR="" FIX_DOCA_URL="" FIX_DOCA_REL="" FIND_REPORT=()
 STATE_DIR=/var/lib/gpu-direct-tests
 STATE=$STATE_DIR/install-state
 BACKUP_DIR=$STATE_DIR/backup
@@ -305,10 +305,19 @@ ofed_kmod_reason() {
     if [[ -z $st ]]; then
         # shellcheck disable=SC2012  # fixed-format paths
         other=$(ls -d /lib/modules/*/updates/dkms/ib_core.ko* 2>/dev/null | cut -d/ -f4 | sort -u | paste -sd' ' || true)
-        local pre utils
+        local pre utils built
         pre=$(installed_matching 'mlnx-ofed-kernel-modules*' | paste -sd' ' || true)
         utils=$(pkg_version mlnx-ofed-kernel-utils || true)
-        if pkg_installed mlnx-ofed-kernel-dkms; then
+        if [[ $utils == *.kver.* ]]; then
+            built=${utils##*.kver.}
+            echo -n "Your OFED was built for kernel $built only (kernel-specific packages, version $utils), and this machine runs $KVER, so only the inbox ib_core is available. "
+            if [[ -d /lib/modules/$built ]]; then
+                echo -n "Either boot $built again (still installed; its OFED modules are there), or "
+            else
+                echo -n "Kernel $built isn't installed any more, so: "
+            fi
+            echo "add OFED's DKMS kernel package at the same OFED version so it is built for every kernel: apt install mlnx-ofed-kernel-dkms=${utils%%.kver.*} (this script plans that). If that build fails, OFED ${utils%%.OFED*} doesn't support $KVER"
+        elif pkg_installed mlnx-ofed-kernel-dkms; then
             echo "mlnx-ofed-kernel-dkms is installed but not registered with DKMS${other:+ (OFED modules exist only for: $other)}. Reinstall it: apt install --reinstall mlnx-ofed-kernel-dkms"
         elif [[ -n $pre ]]; then
             echo "OFED's kernel modules come from a prebuilt package ($pre) built for one kernel${other:+ ($other)}, not DKMS, so nothing rebuilds them for $KVER. Rebuild that package for $KVER (mlnxofedinstall --add-kernel-support / DOCA's doca-kernel-support), or switch to DKMS: apt install mlnx-ofed-kernel-dkms${utils:+=$utils} from the DOCA repo"
@@ -683,6 +692,11 @@ if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
                 plan "Build OFED's kernel modules for $KVER (dkms autoinstall), rebuild nvidia + nvidia-fs against them, update the initramfs (reboot afterwards)" do_ofed_kmods
             else
                 OFED_UTILS_VER=$(pkg_version mlnx-ofed-kernel-utils || true)
+                # Kernel-specific builds (mlnxofedinstall --add-kernel-support / doca-kernel-support) carry
+                # ".kver.<kernel>": the repo's DKMS package has the plain version, and its dependency on
+                # mlnx-ofed-kernel-utils is unversioned, so the installed userspace stays as it is.
+                OFED_BUILT_FOR=""
+                if [[ $OFED_UTILS_VER == *.kver.* ]]; then OFED_BUILT_FOR=${OFED_UTILS_VER##*.kver.}; OFED_UTILS_VER=${OFED_UTILS_VER%%.kver.*}; fi
                 FIX_DOCA_REL="" FIX_DOCA_URL=""
                 if [[ -n $OFED_UTILS_VER ]] && repo_has_version mlnx-ofed-kernel-dkms "$OFED_UTILS_VER"; then
                     repo_desc="from the already configured repo"
@@ -696,6 +710,7 @@ if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
                     warn "No NVIDIA DOCA repo found with mlnx-ofed-kernel-dkms $OFED_UTILS_VER (your installed mlnx-ofed-kernel-utils version), so the kernel part can't be added at the same version. Tried: $(printf '%s; ' "${FIND_REPORT[@]}")${APT_PROXY:+(via apt proxy $APT_PROXY) }Pass --doca-repo <release> if you know which DOCA release your OFED came from"
                 else
                     d="Install OFED's kernel part as DKMS, $repo_desc: apt install mlnx-ofed-kernel-dkms${OFED_UTILS_VER:+=$OFED_UTILS_VER (same version as your OFED userspace)}"
+                    [[ -n $OFED_BUILT_FOR ]] && d+=" (your OFED is a build for kernel $OFED_BUILT_FOR only; the userspace packages stay as they are)"
                     pre=$(installed_matching 'mlnx-ofed-kernel-modules*' | paste -sd' ' || true)
                     [[ -n $pre ]] && d+=" replacing the prebuilt $pre"
                     pkg_installed mlnx-ofed-kernel-dkms && d+=" (reinstall)"
