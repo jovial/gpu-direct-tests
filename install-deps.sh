@@ -169,14 +169,20 @@ if [[ $CUDA_VERSION == auto ]]; then
     CUDA_VERSION=$(installed_matching 'cuda-toolkit-*' | grep -E '^cuda-toolkit-[0-9]+-[0-9]+$' | sed 's/^cuda-toolkit-//' | sort -V | tail -1 || true)
     if [[ -z $CUDA_VERSION ]]; then
         CUDA_VERSION=$CUDA_DEFAULT
-        if [[ -n $DRV_CUDA ]] && [[ $(printf '%s\n' "$DRV_CUDA" "${CUDA_DEFAULT/-/.}" | sort -V | head -1) == "$DRV_CUDA" && $DRV_CUDA != "${CUDA_DEFAULT/-/.}" ]]; then
-            CUDA_VERSION=${DRV_CUDA/./-}
-            warn "Installed driver supports up to CUDA $DRV_CUDA: using CUDA $DRV_CUDA instead of ${CUDA_DEFAULT/-/.}"
+        # Only the major version matters: CUDA minor version compatibility lets e.g. a 13.1
+        # toolkit run on a driver that reports 13.0. A newer *major* version doesn't run.
+        if [[ -n $DRV_CUDA ]] && (( ${DRV_CUDA%%.*} < ${CUDA_DEFAULT%%-*} )); then
+            if [[ ${DRV_CUDA%%.*} == 12 ]]; then
+                CUDA_VERSION=12-9   # last 12.x release; runs on any 12.x driver
+                warn "Installed driver only supports CUDA 12.x ($DRV_CUDA): using CUDA 12.9 instead of ${CUDA_DEFAULT/-/.}"
+            else
+                warn "Installed driver only supports CUDA $DRV_CUDA, too old for this script's CUDA packages: upgrade the driver (--driver-branch) or pass --cuda"
+            fi
         fi
     fi
 fi
-if [[ -n $DRV_CUDA ]] && [[ $(printf '%s\n' "$DRV_CUDA" "${CUDA_VERSION/-/.}" | sort -V | tail -1) != "$DRV_CUDA" ]]; then
-    warn "CUDA ${CUDA_VERSION/-/.} is newer than the installed driver supports ($DRV_CUDA): tools will fail with 'driver version is insufficient'. Upgrade the driver or pick --cuda ${DRV_CUDA/./-}"
+if [[ -n $DRV_CUDA ]] && (( ${CUDA_VERSION%%-*} > ${DRV_CUDA%%.*} )); then
+    warn "CUDA ${CUDA_VERSION/-/.} needs a driver for CUDA ${CUDA_VERSION%%-*}.x; the installed one supports up to $DRV_CUDA, so tools will fail with 'driver version is insufficient'. Upgrade the driver or pick --cuda ${DRV_CUDA/./-}"
 fi
 CUDA_DOT=${CUDA_VERSION/-/.}
 CUDA_HOME=/usr/local/cuda-$CUDA_DOT
