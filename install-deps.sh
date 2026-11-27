@@ -45,6 +45,9 @@ ASSUME_YES=0
 DRY_RUN=0
 UNINSTALL=0
 DOCA_REPO_SET=0
+REPAIR_FIRST=0
+KEEP_OTHER_HEADERS=0
+OTHER_HDRS=()
 OFED_UTILS_VER="" OFED_BUILT_FOR="" FIX_DOCA_URL="" FIX_DOCA_REL="" FIND_REPORT=()
 STATE_DIR=/var/lib/gpu-direct-tests
 STATE=$STATE_DIR/install-state
@@ -83,6 +86,10 @@ Steps (all considered by default except --iommu-pt):
   --iommu-pt            Add iommu=pt to the kernel cmdline (/etc/default/grub.d drop-in) + update-grub
   --no-hold             Don't apt-mark hold the driver/OFED/nvidia-fs packages
   --rebuild-dkms        Force a DKMS rebuild of nvidia + nvidia-fs for the running kernel
+  --keep-other-headers  When adding OFED's DKMS kernel part to an existing OFED, don't remove
+                        the headers of other kernels (by default they are removed so DKMS only
+                        builds for the running kernel; a failed build for another kernel
+                        leaves the package half-configured)
   -h, --help            This help
 EOF
 }
@@ -109,6 +116,7 @@ while [[ $# -gt 0 ]]; do
         --iommu-pt)         DO_IOMMU_PT=1; shift ;;
         --no-hold)          HOLD=0; shift ;;
         --rebuild-dkms)     FORCE_DKMS=1; shift ;;
+        --keep-other-headers) KEEP_OTHER_HEADERS=1; shift ;;
         -h|--help)          usage; exit 0 ;;
         *) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -298,6 +306,22 @@ find_doca_repo_for() {
     done
 }
 
+# Header packages (with a flavour, e.g. linux-headers-6.8.0-151-generic) for kernels other than
+# the running one. DKMS builds for every kernel that has these.
+other_kernel_headers() {
+    installed_matching 'linux-headers-*' | grep -E '^linux-headers-[0-9][^ ]*-[a-z][a-z0-9]*$' \
+        | grep -vxF "linux-headers-$KVER" || true
+}
+# Plan removing header packages (given) and show everything apt would take with them.
+plan_header_removal() {   # plan_header_removal REASON PKG...
+    local why=$1; shift
+    OTHER_HDRS=("$@")
+    local sim
+    sim=$(apt-get -s purge --allow-change-held-packages "${OTHER_HDRS[@]}" 2>/dev/null \
+        | awk '$1 == "Purg" || $1 == "Remv" {print $2}' | sort -u | paste -sd' ' || true)
+    plan "Remove the kernel headers of other kernels so DKMS only builds OFED for $KVER ($why): apt purge ${sim:-${OTHER_HDRS[*]}}. Those kernels stay installed but get no OFED/nvidia modules; removing linux-*-generic/-hwe metapackages also stops automatic kernel upgrades. --keep-other-headers skips this; --uninstall reinstalls them" do_purge_other_headers
+}
+
 # Why OFED's kernel modules aren't there for $KVER, with what to do about it.
 ofed_kmod_reason() {
     local st log other
@@ -339,6 +363,17 @@ ofed_kmod_reason() {
 # Plan: parallel arrays of description / function to run
 PLAN_DESC=() PLAN_FN=() HAVE=()
 plan() { PLAN_DESC+=("$1"); PLAN_FN+=("$2"); }
+# Move the plan steps with the given functions to the front (in their current order): repairs of a
+# half-configured dpkg state must run before anything else uses apt.
+plan_to_front() {
+    local i f front_d=() front_f=() rest_d=() rest_f=()
+    for i in "${!PLAN_FN[@]}"; do
+        f=${PLAN_FN[$i]}
+        if [[ " $* " == *" $f "* ]]; then front_d+=("${PLAN_DESC[$i]}"); front_f+=("$f")
+        else rest_d+=("${PLAN_DESC[$i]}"); rest_f+=("$f"); fi
+    done
+    PLAN_DESC=("${front_d[@]}" "${rest_d[@]}"); PLAN_FN=("${front_f[@]}" "${rest_f[@]}")
+}
 have() { HAVE+=("$*"); }
 
 # --------------------------------------------------------------- preflight ---
@@ -685,6 +720,31 @@ if [[ $NEED_CUDA_REPO -eq 1 ]]; then
     fi
 fi
 
+# ---- Broken half-configured state from a failed OFED DKMS build: either mlnx-ofed-kernel-dkms itself,
+# or (more usually) a kernel headers/image package whose DKMS hook failed to build OFED for that
+# newer kernel during an upgrade. apt keeps reporting errors until it's resolved.
+OFED_DKMS_STATE=$(dpkg-query -W -f='${db:Status-Status}' mlnx-ofed-kernel-dkms 2>/dev/null || true)
+mapfile -t BROKEN_K < <({ dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'linux-headers-*' 'linux-image-*' 2>/dev/null || true; } \
+    | awk '$1 == "half-configured" || $1 == "unpacked" || $1 == "triggers-awaited" {print $2}')
+if [[ ${#BROKEN_K[@]} -gt 0 || ( -n $OFED_DKMS_STATE && $OFED_DKMS_STATE =~ ^(half-configured|unpacked|half-installed)$ ) ]]; then
+    # kernels whose OFED DKMS build isn't installed (other than the running one)
+    mapfile -t failk < <(dkms status mlnx-ofed-kernel 2>/dev/null | grep -v ': installed' | sed -nE 's|^[^,]+, ([^,]+),.*|\1|p' | grep -vxF "$KVER" | sort -u || true)
+    for p in "${BROKEN_K[@]}"; do
+        k=${p#linux-headers-}; k=${k#linux-image-unsigned-}; k=${k#linux-image-}
+        [[ $k =~ ^[0-9] && $k != "$KVER" && " ${failk[*]} " != *" $k "* ]] && failk+=("$k")
+    done
+    warn "Packages left half-configured (${BROKEN_K[*]:-mlnx-ofed-kernel-dkms ($OFED_DKMS_STATE)}): OFED's DKMS build failed for kernel(s) ${failk[*]:-(see dkms status)}, so apt keeps reporting errors"
+    if [[ ${#failk[@]} -gt 0 && $KEEP_OTHER_HEADERS -eq 0 ]]; then
+        hk=()
+        for k in "${failk[@]}"; do
+            [[ -n $(dpkg-query -W -f='${db:Status-Status}' "linux-headers-$k" 2>/dev/null || true) ]] && hk+=("linux-headers-$k")
+        done
+        [[ ${#hk[@]} -gt 0 ]] && plan_header_removal "OFED's build failed for them" "${hk[@]}"
+    fi
+    plan "dpkg --configure -a (finish configuring the packages left half-configured)" do_dpkg_configure
+    REPAIR_FIRST=1
+fi
+
 # ---- OFED installed but nvidia_peermem not loaded: is the loaded RDMA stack OFED's?
 if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
     ofed_diagnose
@@ -718,6 +778,10 @@ if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
                     [[ -n $pre ]] && d+=" replacing the prebuilt $pre"
                     pkg_installed mlnx-ofed-kernel-dkms && d+=" (reinstall)"
                     d+=", build it for $KVER, rebuild nvidia + nvidia-fs against it, update the initramfs (reboot afterwards)"
+                    if [[ $KEEP_OTHER_HEADERS -eq 0 ]]; then
+                        mapfile -t oh < <(other_kernel_headers)
+                        [[ ${#oh[@]} -gt 0 ]] && plan_header_removal "an older OFED often doesn't build for newer kernels" "${oh[@]}"
+                    fi
                     plan "$d" do_ofed_kmod_pkg
                 fi
             fi ;;
@@ -864,6 +928,9 @@ else
     fi
 fi
 
+# Repairs of a half-configured dpkg state first: apt refuses to install anything until then
+if [[ ${REPAIR_FIRST:-0} -eq 1 ]]; then plan_to_front do_purge_other_headers do_dpkg_configure; fi
+
 # ================================================================== PLAN ===
 step "Ubuntu $VERSION_ID, kernel $KVER, CUDA $CUDA_DOT, driver branch $DRIVER_BRANCH (if installed)"
 if [[ ${#HAVE[@]} -gt 0 ]]; then
@@ -949,6 +1016,14 @@ do_ofed() {
     info "doca-ofed $(pkg_version doca-ofed)"
     # So the first boot loads OFED's ib_core/mlx5 rather than inbox copies from the old initramfs
     do_initramfs
+}
+
+do_purge_other_headers() {
+    apt-get purge -y --allow-change-held-packages "${OTHER_HDRS[@]}"
+}
+
+do_dpkg_configure() {
+    dpkg --configure -a || warn "dpkg --configure -a still fails: see dkms status and the build logs under /var/lib/dkms/mlnx-ofed-kernel/"
 }
 
 do_initramfs() {
