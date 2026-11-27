@@ -5,12 +5,16 @@ actually work on a GPU node, with a tick or cross per check.
 
 | File | What it does |
 |---|---|
+| [`install-deps.sh`](install-deps.sh) | Ubuntu 24.04: checks what's installed, shows a plan (DOCA-OFED, driver, CUDA + GDS, NCCL, perftest with CUDA, nccl-tests, host config) and installs only what's missing after confirmation. Also reports IOMMU/ACS state |
 | [`gdcheck.sh`](gdcheck.sh) | Main checker: about 40 config and functional checks, PASS/FAIL/WARN, overall verdict, non-zero exit on failure |
+| [`tools/gdr-vm-test.sh`](tools/gdr-vm-test.sh) | GPUDirect RDMA between two **VMs** (or nodes) over ssh: preflight on both, byte-checked RDMA WRITE/READ between GPU/host memory, perftest bandwidth, dmesg, verdict |
+| [`tools/gdr-verify.c`](tools/gdr-verify.c) | Small verbs + CUDA program used by the VM test: moves patterns between GPU/host buffers on two nodes and checks every word |
 | [`tools/gdr-perftest-2node.sh`](tools/gdr-perftest-2node.sh) | GPU↔GPU RDMA bandwidth between two nodes vs a host-memory baseline |
 | [`tools/gds-bench.sh`](tools/gds-bench.sh) | gdsio sweep on Weka: GDS vs CPU bounce buffer, CSV output |
 | [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy |
 | [`examples/cufile.json.weka-snippet`](examples/cufile.json.weka-snippet) | cuFile settings needed for Weka |
 | [`docs/weka-gds-setup.md`](docs/weka-gds-setup.md) | Creating Weka filesystems and mounting clients in DPDK mode, configuring GDS |
+| [`docs/vm-gdr.md`](docs/vm-gdr.md) | GPUDirect RDMA in VMs: running the VM test, hypervisor requirements, OpenStack notes |
 | [`docs/blockers.md`](docs/blockers.md) | Known blockers, symptom → cause → fix |
 
 ## Quick start
@@ -18,8 +22,16 @@ actually work on a GPU node, with a tick or cross per check.
 ```bash
 scp -r gpu-direct-tests gpu-node:
 ssh gpu-node
-sudo ./gpu-direct-tests/gdcheck.sh -m /mnt/weka/gds-test
+sudo ./gpu-direct-tests/install-deps.sh --dry-run   # what would be installed/changed
+sudo ./gpu-direct-tests/install-deps.sh             # shows the plan again and asks before applying
+sudo ./gpu-direct-tests/gdcheck.sh                  # finds the wekafs mounts, asks which to test if several
 ```
+
+`gdcheck.sh` checks every wekafs mount (UDP mode, read-only, writable, free space) and runs the GDS
+I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test files always go in a new
+`gdcheck-<host>-<time>-<pid>` directory, removed afterwards unless `--keep`.
+
+Between two VMs: `tools/gdr-vm-test.sh --peer <other-vm>` (see [docs/vm-gdr.md](docs/vm-gdr.md)).
 
 Each node has its own `cufile.json` and PCIe topology, so run the checker on every node.
 
@@ -58,7 +70,7 @@ disabled, checking the log for `GDRDMA`.
 **GPUDirect Storage**: libcufile, gdsio, `nvidia-fs` (+ PeerDirect support),
 `cufile.json` (`rdma_dev_addr_list` IPs exist locally and are on ACTIVE RDMA ports,
 compat mode, `fs.weka.rdma_write_support`), `gdscheck -p` (WekaFS / Userspace RDMA / PeerDirect).
-**WekaFS**: CLI, running client container, UDP-mode detection, kernel driver, mount, writability, space.
+**WekaFS**: CLI, running client container, UDP-mode detection, kernel driver; for every wekafs mount: UDP mount option, read-only, writability (dedicated test directory), free space.
 **GDS functional**: gdsio write+verify, write and read throughput with **`allow_compat_mode=false`**
 (so falling back to CPU is an error, not a slowdown), CPU-bounce baseline, and confirmation that
 nvidia-fs I/O counters moved.
@@ -66,8 +78,9 @@ nvidia-fs I/O counters moved.
 ## Requirements on the target node
 
 Ubuntu 22.04/24.04 (targeted; should work on other distros). bash, python3, iproute2, pciutils; NVIDIA driver; CUDA + `nvidia-gds`; CUDA-enabled
-`perftest` for the functional GDR test (build steps in [docs/blockers.md](docs/blockers.md#perftest));
-Weka client. Missing tools produce SKIP/WARN, not crashes.
+`perftest` for the functional GDR test; Weka client. On Ubuntu 24.04 `install-deps.sh` installs all of
+these except the Weka client (mounting from the backends installs it). Manual perftest build steps are in
+[docs/blockers.md](docs/blockers.md#perftest). Missing tools produce SKIP/WARN, not crashes.
 
 ## Caveats
 

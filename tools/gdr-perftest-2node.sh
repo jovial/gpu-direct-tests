@@ -2,7 +2,7 @@
 #
 # gdr-perftest-2node.sh - GPUDirect RDMA bandwidth between two nodes with perftest.
 #
-# Runs ib_write_bw / ib_read_bw three ways so you can compare:
+# Runs ib_write_bw / ib_read_bw two ways so you can compare:
 #   host -> host     (baseline: what the wire can do)
 #   gpu  -> gpu      (GPUDirect RDMA, peermem or dmabuf)
 #
@@ -36,7 +36,9 @@ if [[ $ROLE != server && $ROLE != client ]] || [[ $ROLE == client && -z $SERVER 
     sed -n '2,20p' "$0"; exit 2
 fi
 command -v ib_write_bw >/dev/null || { echo "perftest not installed" >&2; exit 1; }
-ib_write_bw --help 2>&1 | grep -q -- --use_cuda || { echo "perftest built without CUDA (see docs/blockers.md#perftest)" >&2; exit 1; }
+help=$(ib_write_bw --help 2>&1)   # perftest exits 1 on --help, so don't pipe it under pipefail
+grep -q -- --use_cuda <<<"$help" || { echo "perftest built without CUDA (see docs/blockers.md#perftest)" >&2; exit 1; }
+export CUDA_DEVICE_ORDER=PCI_BUS_ID   # -g N = nvidia-smi index
 
 common=(-d "$DEV" -s "$SIZE" -D 10 --report_gbits -F)
 [[ -n $GID ]] && common+=(-x "$GID")

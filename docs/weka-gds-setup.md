@@ -93,7 +93,8 @@ dpkg -i cuda-keyring_1.1-1_all.deb && apt update
    against OFED's peer-memory API. Avoid Ubuntu's prebuilt `linux-modules-nvidia-*`
    packages here. They're built against the inbox `ib_core`, so `nvidia_peermem` won't load.
    Hold the driver version (`apt-mark hold`) so an unattended upgrade doesn't break the stack.
-3. **CUDA toolkit + GDS**: `apt install cuda-toolkit-12-x nvidia-gds-12-x`
+3. **CUDA toolkit + GDS**: `apt install cuda-toolkit-X-Y nvidia-gds-X-Y` (e.g. `13-0` with driver 580;
+   the CUDA version must be supported by the driver, see `nvidia-smi`)
    (pulls in `nvidia-fs-dkms`, `libcufile`, `gdsio`, `gdscheck`). Ubuntu's own
    `nvidia-cuda-toolkit` package doesn't include GDS; use the NVIDIA repo.
 4. Load and persist the modules:

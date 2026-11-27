@@ -61,7 +61,7 @@ Fix: add `iommu=pt` to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, run 
 
 ## Virtual machines
 
-GPUDirect inside a VM is possible but awkward:
+GPUDirect inside a VM is possible but awkward. Test it with `tools/gdr-vm-test.sh` and see [vm-gdr.md](vm-gdr.md) for the hypervisor side:
 - GPU and NIC (PF or SR-IOV VF) must both be passed through. P2P between them
   must be allowed by the host: ACS settings, both in compatible IOMMU groups,
   and a hypervisor that exposes a sensible PCIe topology (QEMU `pcie-root-port` /

@@ -14,6 +14,7 @@
 
 set -o pipefail
 export LC_ALL=C
+export CUDA_DEVICE_ORDER=PCI_BUS_ID   # CUDA device N = nvidia-smi GPU N (perftest, gdsio, NCCL)
 
 PROG=${0##*/}
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
@@ -41,8 +42,11 @@ Usage: $PROG [options]
 Checks GPUDirect RDMA and GPUDirect Storage (WekaFS) readiness on this node.
 
 Options:
-  -m, --weka-mount DIR   Directory on a WekaFS mount to run GDS I/O tests in
-                         (default: first wekafs mount found)
+  -m, --weka-mount DIR   Directory on a WekaFS mount to run GDS I/O tests in, or 'all'
+                         to test every wekafs mount. Default: the only usable mount,
+                         or ask which one if there are several (first one if no tty).
+                         A new gdcheck-<host>-<time>-<pid> directory is always created
+                         there for the test files and removed afterwards
   -g, --gpu N            GPU index to test (default: 0)
   -d, --rdma-dev DEV     RDMA device for perftest (default: closest active NIC to the GPU)
       --only gdr|gds     Only run GPUDirect RDMA or GPUDirect Storage checks
@@ -52,7 +56,7 @@ Options:
       --threads N        gdsio threads (default: $GDSIO_THREADS)
       --nccl-tests DIR   Directory containing nccl-tests binaries (all_reduce_perf)
       --logdir DIR       Where to write command logs (default: ./gdcheck-<host>-<time>)
-      --keep             Keep gdsio test files on the Weka mount
+      --keep             Keep the test directory and gdsio files on the Weka mount
       --ascii            Use [PASS]/[FAIL] instead of tick/cross symbols
   -v, --verbose          Print extra detail
   -h, --help             This help
@@ -153,7 +157,8 @@ DMABUF=0
 IS_VM=0
 GDR_FUNC=""      # PASS / FAIL / "" (not run)
 GDS_FUNC=""
-TESTDIR=""
+TESTDIRS=()      # dedicated test dirs for the GDS functional test (one per selected mount)
+declare -A MOUNT_OPTS=() TESTDIR_OF=()
 GDSIO=""
 GDSCHECK=""
 CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
@@ -165,8 +170,17 @@ cleanup() {
     if [[ -n $RW_STATS_ORIG && -w /sys/module/nvidia_fs/parameters/rw_stats_enabled ]]; then
         echo "$RW_STATS_ORIG" >/sys/module/nvidia_fs/parameters/rw_stats_enabled 2>/dev/null
     fi
-    if [[ $KEEP -eq 0 && -n $TESTDIR && -d $TESTDIR ]]; then
-        rm -rf -- "$TESTDIR"
+    # Remove only the directories this run created (listed by make_testdir). --keep keeps
+    # the ones the GDS test used; the per-mount probe directories always go.
+    local d t used
+    if [[ -n ${LOGDIR:-} && -f $LOGDIR/.created-dirs ]]; then
+        while IFS= read -r d; do
+            [[ -n $d && -d $d ]] || continue
+            used=0
+            for t in "${TESTDIRS[@]}"; do [[ $t == "$d" ]] && used=1; done
+            [[ $KEEP -eq 1 && $used -eq 1 ]] && continue
+            rm -rf -- "$d"
+        done <"$LOGDIR/.created-dirs"
     fi
 }
 trap cleanup EXIT
@@ -175,6 +189,7 @@ trap 'exit 130' INT TERM
 [[ -z $LOGDIR ]] && LOGDIR="./gdcheck-$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$LOGDIR" || { echo "Cannot create log dir $LOGDIR" >&2; exit 2; }
 LOGDIR=$(cd "$LOGDIR" && pwd)
+: >"$LOGDIR/.created-dirs"   # this run's test dirs only: never delete dirs kept by an earlier run
 
 # Helper for cufile.json: it allows // comments, so strip them before parsing.
 CUFILE_PY="$LOGDIR/cufile_tool.py"
@@ -260,7 +275,7 @@ check_platform() {
     fi
 
     local virt
-    virt=$(systemd-detect-virt 2>/dev/null)
+    virt=$(systemd-detect-virt --vm 2>/dev/null)   # containers aren't VMs
     if [[ -z $virt || $virt == none ]]; then
         pass "Bare metal (no hypervisor detected)"
     else
@@ -280,6 +295,9 @@ check_platform() {
     ml=$(ulimit -l)
     if [[ $ml == unlimited ]]; then
         pass "Locked memory limit (ulimit -l) is unlimited"
+    elif [[ $EUID -eq 0 ]]; then
+        # root has CAP_IPC_LOCK, so this run's tests aren't limited; other users and services are
+        warn "Locked memory limit (ulimit -l) is ${ml} KiB" "Doesn't affect these root tests, but non-root RDMA/cuFile apps need it: add '* - memlock unlimited' in /etc/security/limits.d/, LimitMEMLOCK=infinity for systemd units, --ulimit memlock=-1 for containers"
     else
         fail "Locked memory limit (ulimit -l) is ${ml} KiB" "RDMA memory registration needs it: add '* - memlock unlimited' in /etc/security/limits.d/, LimitMEMLOCK=infinity for systemd units, --ulimit memlock=-1 for containers"
     fi
@@ -322,7 +340,7 @@ check_gpu() {
     info "Functional tests will use GPU$GPU_ID"
 
     if grep -qi 'open kernel module' /proc/driver/nvidia/version 2>/dev/null ||
-        modinfo nvidia 2>/dev/null | grep -q '^license:.*Dual MIT/GPL'; then
+        grep -q '^license:.*Dual MIT/GPL' <<<"$(modinfo nvidia 2>/dev/null)"; then
         OPEN_KMOD=1
         pass "NVIDIA open kernel modules in use"
     else
@@ -387,8 +405,19 @@ check_rdma() {
         fail "No RDMA port is ACTIVE" "Check cabling, subnet manager (IB: 'sminfo') or link state ('rdma link')"
     fi
 
+    # DOCA >= 3.x may not ship ofed_info: fall back to the packages / OFED kernel sources
+    local ofed=""
     if have ofed_info; then
-        pass "Mellanox/NVIDIA OFED stack: $(ofed_info -s 2>/dev/null | tr -d ':')"
+        ofed=$(ofed_info -s 2>/dev/null | tr -d ':')
+    elif have dpkg-query && dpkg-query -W -f='${Version}' doca-ofed >/dev/null 2>&1; then
+        ofed="doca-ofed $(dpkg-query -W -f='${Version}' doca-ofed)"
+    elif have dpkg-query && dpkg-query -W -f='${Version}' mlnx-ofed-kernel-dkms >/dev/null 2>&1; then
+        ofed="mlnx-ofed-kernel-dkms $(dpkg-query -W -f='${Version}' mlnx-ofed-kernel-dkms)"
+    elif [[ -d /usr/src/ofa_kernel ]]; then
+        ofed="OFED kernel sources in /usr/src/ofa_kernel"
+    fi
+    if [[ -n $ofed ]]; then
+        pass "Mellanox/NVIDIA OFED stack: $ofed"
     else
         info "No MLNX_OFED/DOCA-OFED detected (inbox rdma-core)" "nvidia_peermem needs OFED's peer-memory API; with inbox drivers use DMA-BUF"
     fi
@@ -515,14 +544,14 @@ check_topology() {
 
 check_gdr() {
     section "GPUDirect RDMA"
-    if lsmod | grep -q '^nvidia_peermem '; then
+    if [[ -d /sys/module/nvidia_peermem ]]; then
         PEERMEM=1
         pass "nvidia_peermem module loaded"
-    elif lsmod | grep -q '^nv_peer_mem '; then
+    elif [[ -d /sys/module/nv_peer_mem ]]; then
         PEERMEM=1
         pass "Legacy nv_peer_mem module loaded"
     elif modinfo nvidia_peermem >/dev/null 2>&1; then
-        warn "nvidia_peermem installed but not loaded" "modprobe nvidia_peermem; persist with: echo nvidia_peermem > /etc/modules-load.d/nvidia-peermem.conf. 'Invalid argument' means the driver wasn't built against MLNX/DOCA-OFED"
+        warn "nvidia_peermem installed but not loaded" "modprobe nvidia_peermem; persist it in /etc/modules-load.d/gpudirect.conf (install-deps.sh does). 'Invalid argument' means the driver wasn't built against MLNX/DOCA-OFED"
     else
         info "nvidia_peermem not installed"
     fi
@@ -657,14 +686,14 @@ check_gds() {
     [[ -z $GDSIO ]] && have gdsio && GDSIO=$(command -v gdsio)
     [[ -z $GDSCHECK ]] && have gdscheck && GDSCHECK=$(command -v gdscheck)
 
-    if ldconfig -p 2>/dev/null | grep -q 'libcufile\.so'; then
+    if grep -q 'libcufile\.so' <<<"$(ldconfig -p 2>/dev/null)"; then
         pass "libcufile installed"
     else
         fail "libcufile not found" "Install GDS from the NVIDIA CUDA apt repo: apt install nvidia-gds (or nvidia-gds-<cuda-ver>)"
     fi
     [[ -n $GDSIO ]] && pass "gdsio found: $GDSIO" || warn "gdsio not found" "Part of the nvidia-gds package ($CUDA_HOME/gds/tools/gdsio)"
 
-    if lsmod | grep -q '^nvidia_fs '; then
+    if [[ -d /sys/module/nvidia_fs ]]; then
         pass "nvidia-fs module loaded ($(awk '{print $NF; exit}' /proc/driver/nvidia-fs/version 2>/dev/null))"
         if grep -q 'Mellanox PeerDirect Supported: False' /proc/driver/nvidia-fs/stats 2>/dev/null; then
             fail "nvidia-fs reports 'Mellanox PeerDirect Supported: False'" "Install DOCA/MLNX-OFED first, then rebuild nvidia-fs (dkms autoinstall or reinstall nvidia-fs-dkms) and load nvidia_peermem"
@@ -774,48 +803,110 @@ check_weka() {
         fi
     fi
 
-    if lsmod | grep -qE '^wekafs(io|gw) '; then
+    if grep -qE '^wekafs(io|gw) ' /proc/modules; then
         pass "Weka kernel driver loaded ($(lsmod | awk '/^wekafs/{printf "%s ", $1}'))"
     else
         fail "Weka kernel driver (wekafsio) not loaded"
     fi
 
-    local mnts
-    mapfile -t mnts < <(awk '$3=="wekafs" {print $2}' /proc/mounts)
+    # --- every wekafs mount: mode, writability (via a dedicated directory), space
+    local mnts=() srcs=() m src opts i
+    while read -r src m opts; do
+        m=${m//\\040/ }; m=${m//\\011/$'\t'}; m=${m//\\134/\\}   # /proc/mounts octal escapes
+        srcs+=("$src") mnts+=("$m")
+        MOUNT_OPTS[$m]=$opts
+    done < <(awk '$3=="wekafs" {print $1, $2, $4}' "${GDCHECK_PROC_MOUNTS:-/proc/mounts}" | sort -k2 -u)   # env: test hook
     if [[ ${#mnts[@]} -eq 0 ]]; then
         fail "No wekafs filesystems mounted" "mount -t wekafs -o net=<iface> <backend>/<fs> /mnt/weka (docs/weka-gds-setup.md)"
         return
     fi
-    detail "wekafs mounts: ${mnts[*]}"
-    [[ -z $WEKA_MOUNT ]] && WEKA_MOUNT=${mnts[0]}
-    local fst opts
-    fst=$(findmnt -n -o FSTYPE -T "$WEKA_MOUNT" 2>/dev/null)
-    if [[ $fst != wekafs ]]; then
-        fail "$WEKA_MOUNT is not on a wekafs mount (${fst:-missing})"
-        return
-    fi
-    opts=$(findmnt -n -o OPTIONS -T "$WEKA_MOUNT")
-    pass "Using $WEKA_MOUNT (wekafs)"
-    vdetail "mount options: $opts"
-    if [[ $opts == *net=udp* ]]; then
-        fail "$WEKA_MOUNT mounted with net=udp" "UDP mode cannot do GDS; remount with -o net=<rdma-capable-iface>"
-    fi
+    pass "${#mnts[@]} wekafs mount(s) found"
 
-    TESTDIR="$WEKA_MOUNT/.gdcheck-$(hostname -s)-$$"
-    if mkdir -p "$TESTDIR" 2>/dev/null && touch "$TESTDIR/.w" 2>/dev/null; then
-        pass "Test directory writable: $TESTDIR"
-    else
-        fail "Cannot write to $WEKA_MOUNT" "Check directory permissions / filesystem quota, or pass --weka-mount to a writable directory"
-        TESTDIR=""
+    local usable=() need
+    need=$(numfmt --from=iec "$GDSIO_SIZE" 2>/dev/null || echo 1073741824)
+    need=$(( (need / 1048576) * (GDSIO_THREADS + 1) + 64 ))
+    for i in "${!mnts[@]}"; do
+        m=${mnts[$i]}
+        opts=${MOUNT_OPTS[$m]}
+        local label="$m (fs ${srcs[$i]##*/})" mbad=0 dir avail
+        vdetail "$m mount options: $opts"
+        if [[ $opts == *net=udp* ]]; then
+            fail "$label mounted with net=udp" "UDP mode cannot do GDS; remount with -o net=<rdma-capable-iface>"
+            mbad=1
+        fi
+        if [[ ,$opts, == *,ro,* ]]; then
+            fail "$label is mounted read-only"
+            continue
+        fi
+        if dir=$(make_testdir "$m"); then
+            avail=$(df -B1M --output=avail "$dir" 2>/dev/null | tail -1 | tr -d ' ')
+            if [[ -n $avail && $avail -lt $need ]]; then
+                warn "$label: only ${avail} MiB free; gdsio needs ~${need} MiB" "Use --size / --threads to shrink the test"
+            else
+                pass "$label writable, ${avail:-?} MiB free"
+            fi
+            TESTDIR_OF[$m]=$dir
+            [[ $mbad -eq 0 ]] && usable+=("$m")
+        else
+            fail "$label: cannot create a test directory" "Check permissions / quota, or pass --weka-mount <writable dir on Weka>"
+        fi
+    done
+
+    # --- pick where the GDS functional test runs
+    if [[ $WEKA_MOUNT == all ]]; then
+        for m in "${usable[@]}"; do TESTDIRS+=("${TESTDIR_OF[$m]}"); done
+    elif [[ -n $WEKA_MOUNT ]]; then
+        if [[ $(findmnt -n -o FSTYPE -T "$WEKA_MOUNT" 2>/dev/null) != wekafs ]]; then
+            fail "--weka-mount $WEKA_MOUNT is not on a wekafs mount"
+            return
+        fi
+        m=$(findmnt -n -o TARGET -T "$WEKA_MOUNT")
+        if [[ $(cd "$WEKA_MOUNT" 2>/dev/null && pwd) == "$m" && -n ${TESTDIR_OF[$m]:-} ]]; then
+            TESTDIRS+=("${TESTDIR_OF[$m]}")
+        elif dir=$(make_testdir "$WEKA_MOUNT"); then
+            TESTDIRS+=("$dir")
+        else
+            fail "Cannot create a test directory under $WEKA_MOUNT"
+        fi
+    elif [[ ${#usable[@]} -eq 1 ]]; then
+        TESTDIRS+=("${TESTDIR_OF[${usable[0]}]}")
+    elif [[ ${#usable[@]} -gt 1 ]]; then
+        local chosen
+        mapfile -t chosen < <(choose_mount "${usable[@]}")
+        for m in "${chosen[@]}"; do TESTDIRS+=("${TESTDIR_OF[$m]}"); done
+    fi
+    for dir in "${TESTDIRS[@]}"; do info "GDS I/O test directory: $dir"; done
+}
+
+# Create a new, uniquely named directory for test files and remember it for cleanup.
+make_testdir() {
+    local d
+    d="${1%/}/gdcheck-$(hostname -s)-$(date +%Y%m%d-%H%M%S)-$$"
+    mkdir -- "$d" 2>/dev/null || return 1
+    printf '%s\n' "$d" >>"$LOGDIR/.created-dirs"     # runs in $(...): record for cleanup via a file
+    touch -- "$d/.w" 2>/dev/null || return 1
+    echo "$d"
+}
+
+# Ask which mount to use (stdin is a terminal), else take the first. Prints the choice.
+choose_mount() {
+    local i ans
+    if [[ ! -t 0 ]]; then
+        printf '      %s\n' "Several usable wekafs mounts; no terminal to ask, using $1 (use --weka-mount DIR or 'all')" >&2
+        echo "$1"
         return
     fi
-    local avail need
-    avail=$(df -B1M --output=avail "$TESTDIR" | tail -1 | tr -d ' ')
-    need=$(numfmt --from=iec "$GDSIO_SIZE" 2>/dev/null)
-    need=$(( (need / 1048576) * (GDSIO_THREADS + 1) + 64 ))
-    if [[ -n $avail && $avail -lt $need ]]; then
-        warn "Only ${avail} MiB free on $WEKA_MOUNT; gdsio needs ~${need} MiB" "Use --size / --threads to shrink the test"
-    fi
+    {
+        echo "      Several wekafs mounts can be used for the GDS I/O test:"
+        for i in $(seq 1 $#); do echo "        $i) ${!i}"; done
+        echo "        a) all of them"
+    } >&2
+    while :; do
+        read -r -p "      Use which one? [1] " ans </dev/tty
+        ans=${ans:-1}
+        if [[ $ans == a ]]; then printf '%s\n' "$@"; return; fi
+        [[ $ans =~ ^[0-9]+$ && $ans -ge 1 && $ans -le $# ]] && { echo "${!ans}"; return; }
+    done
 }
 
 nvfs_count() { # nvfs_count Reads|Writes
@@ -830,7 +921,7 @@ check_gds_functional() {
     if [[ $RUN_FUNC -eq 0 ]]; then skip "Skipped (--no-func)"; return; fi
     if [[ $HAVE_GPU -eq 0 ]]; then skip "No GPU"; return; fi
     if [[ -z $GDSIO ]]; then skip "gdsio not available"; return; fi
-    if [[ -z $TESTDIR ]]; then skip "No writable WekaFS directory"; return; fi
+    if [[ ${#TESTDIRS[@]} -eq 0 ]]; then skip "No writable WekaFS directory"; return; fi
     if [[ ! -r $CUFILE_JSON ]] || ! python3 "$CUFILE_PY" strict "$CUFILE_JSON" "$LOGDIR/cufile-strict.json" "$LOGDIR" >/dev/null 2>&1; then
         skip "Could not build a strict cufile.json from $CUFILE_JSON"
         return
@@ -843,58 +934,73 @@ check_gds_functional() {
         RW_STATS_ORIG=$(cat "$ctl")
         echo 1 >"$ctl"
     fi
-    local r0 w0 r1 w1
-    r0=$(nvfs_count Reads)
-    w0=$(nvfs_count Writes)
 
-    local base=(-d "$GPU_ID" -x 0) rc tp ok=1
-    # 1. write with read-back verification
-    run gdsio-verify 300 "$GDSIO" -f "$TESTDIR/verify.dat" "${base[@]}" -w 1 -s 64M -i 1M -I 1 -V
-    rc=$?
-    if [[ $rc -eq 0 ]] && ! grep -qiE 'error|mismatch|fail' "$LOGDIR/gdsio-verify.log"; then
-        pass "GDS write + read-back verify (64 MiB) on GPU$GPU_ID"
-    else
-        ok=0
-        fail "GDS write/verify failed (rc=$rc)" "See $LOGDIR/gdsio-verify.log and $LOGDIR/cufile*.log"
-    fi
-    # 2. throughput, write then read (same file layout)
-    run gdsio-write 600 "$GDSIO" -D "$TESTDIR" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 1
-    rc=$?
-    tp=$(gdsio_tp "$LOGDIR/gdsio-write.log")
-    if [[ $rc -eq 0 && -n $tp ]]; then
-        pass "GDS write: $tp ($GDSIO_THREADS threads x $GDSIO_SIZE, io $GDSIO_IO)"
-    else
-        ok=0
-        fail "GDS write throughput test failed (rc=$rc)" "See $LOGDIR/gdsio-write.log"
-    fi
-    run gdsio-read 600 "$GDSIO" -D "$TESTDIR" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
-    rc=$?
-    tp=$(gdsio_tp "$LOGDIR/gdsio-read.log")
-    if [[ $rc -eq 0 && -n $tp ]]; then
-        pass "GDS read:  $tp"
-    else
-        ok=0
-        fail "GDS read throughput test failed (rc=$rc)" "See $LOGDIR/gdsio-read.log"
-    fi
-    # 3. CPU bounce-buffer baseline for comparison
-    run gdsio-read-cpu 600 "$GDSIO" -D "$TESTDIR" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
-    tp=$(gdsio_tp "$LOGDIR/gdsio-read-cpu.log")
-    [[ -n $tp ]] && info "Baseline read via CPU bounce buffer (-x 2): $tp"
+    local dir i ok=1 sfx=""
+    for i in "${!TESTDIRS[@]}"; do
+        dir=${TESTDIRS[$i]}
+        [[ ${#TESTDIRS[@]} -gt 1 ]] && sfx="-$((i + 1))"
+        gds_functional_one "$dir" "$sfx" || ok=0
+    done
 
-    r1=$(nvfs_count Reads)
-    w1=$(nvfs_count Writes)
-    if [[ -n $r0 && -n $r1 ]]; then
-        if ((r1 > r0 || w1 > w0)); then
-            pass "nvidia-fs counters moved (reads +$((r1 - r0)), writes +$((w1 - w0))): I/O took the GDS kernel path"
-        else
-            warn "nvidia-fs read/write counters did not change" "Either stats are disabled (rw_stats_enabled=0, run as root) or I/O bypassed nvidia-fs"
-        fi
-    fi
     if grep -qiE 'compat' "$LOGDIR"/cufile*.log 2>/dev/null; then
         warn "cufile log mentions compat mode" "$(grep -hiE 'compat' "$LOGDIR"/cufile*.log | head -1 | cut -c1-160)"
     fi
     [[ $ok -eq 1 ]] && GDS_FUNC=PASS || GDS_FUNC=FAIL
     unset CUFILE_ENV_PATH_JSON
+}
+
+# gds_functional_one DIR LOG_SUFFIX -> 0 if all GDS I/O passed in DIR
+gds_functional_one() {
+    local dir=$1 sfx=$2 where="" r0 w0 r1 w1 rc tp ok=1
+    local base=(-d "$GPU_ID" -x 0)
+    [[ ${#TESTDIRS[@]} -gt 1 ]] && where=" [$(findmnt -n -o TARGET -T "$dir")]"
+    [[ -n $where ]] && detail "Testing in $dir"
+    r0=$(nvfs_count Reads)
+    w0=$(nvfs_count Writes)
+
+    # 1. write with read-back verification
+    run "gdsio-verify$sfx" 300 "$GDSIO" -f "$dir/verify.dat" "${base[@]}" -w 1 -s 64M -i 1M -I 1 -V
+    rc=$?
+    if [[ $rc -eq 0 ]] && ! grep -qiE 'error|mismatch|fail' "$LOGDIR/gdsio-verify$sfx.log"; then
+        pass "GDS write + read-back verify (64 MiB) on GPU$GPU_ID$where"
+    else
+        ok=0
+        fail "GDS write/verify failed (rc=$rc)$where" "See $LOGDIR/gdsio-verify$sfx.log and $LOGDIR/cufile*.log"
+    fi
+    # 2. throughput, write then read (same file layout)
+    run "gdsio-write$sfx" 600 "$GDSIO" -D "$dir" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 1
+    rc=$?
+    tp=$(gdsio_tp "$LOGDIR/gdsio-write$sfx.log")
+    if [[ $rc -eq 0 && -n $tp ]]; then
+        pass "GDS write: $tp ($GDSIO_THREADS threads x $GDSIO_SIZE, io $GDSIO_IO)$where"
+    else
+        ok=0
+        fail "GDS write throughput test failed (rc=$rc)$where" "See $LOGDIR/gdsio-write$sfx.log"
+    fi
+    run "gdsio-read$sfx" 600 "$GDSIO" -D "$dir" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
+    rc=$?
+    tp=$(gdsio_tp "$LOGDIR/gdsio-read$sfx.log")
+    if [[ $rc -eq 0 && -n $tp ]]; then
+        pass "GDS read:  $tp$where"
+    else
+        ok=0
+        fail "GDS read throughput test failed (rc=$rc)$where" "See $LOGDIR/gdsio-read$sfx.log"
+    fi
+    # 3. CPU bounce-buffer baseline for comparison
+    run "gdsio-read-cpu$sfx" 600 "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
+    tp=$(gdsio_tp "$LOGDIR/gdsio-read-cpu$sfx.log")
+    [[ -n $tp ]] && info "Baseline read via CPU bounce buffer (-x 2): $tp$where"
+
+    r1=$(nvfs_count Reads)
+    w1=$(nvfs_count Writes)
+    if [[ -n $r0 && -n $r1 ]]; then
+        if ((r1 > r0 || w1 > w0)); then
+            pass "nvidia-fs counters moved (reads +$((r1 - r0)), writes +$((w1 - w0))): I/O took the GDS kernel path$where"
+        else
+            warn "nvidia-fs read/write counters did not change$where" "Either stats are disabled (rw_stats_enabled=0, run as root) or I/O bypassed nvidia-fs"
+        fi
+    fi
+    return $((1 - ok))
 }
 
 # ================================================================ summary ===
