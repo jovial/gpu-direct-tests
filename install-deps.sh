@@ -264,8 +264,11 @@ list_block() { [[ $# -gt 0 ]] && printf '%s\n' "$@" | sort | paste -sd' ' | fold
 # Packages apt would remove for these install args (simulation only)
 apt_sim_removals() {
     apt-get -s install --purge --allow-downgrades --allow-change-held-packages "$@" 2>/dev/null \
-        | awk '$1 == "Remv" || $1 == "Purg" {print $2}' | sort -u
+        | awk '$1 == "Remv" || $1 == "Purg" {print $2}' | native_names
 }
+# dpkg's ${binary:Package} says "libx11-6:amd64" for Multi-Arch: same packages, apt's output says
+# "libx11-6": compare names with the native architecture suffix stripped.
+native_names() { sed "s/:$(dpkg --print-architecture)\$//" | sort -u; }
 repo_has_version() { apt-cache madison "$1" 2>/dev/null | awk -F'|' -v v="$2" '{gsub(/ /, "", $2)} $2 == v {x = 1} END {exit !x}'; }
 
 do_uninstall() {
@@ -347,7 +350,7 @@ do_uninstall() {
     args=("${avail_restore[@]}")
     for p in "${remove[@]}"; do args+=("$p-"); done
     if [[ ${#args[@]} -gt 0 ]]; then
-        mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "") || true)
+        mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "" | native_names) || true)
         if [[ ${#unexpected[@]} -gt 0 ]]; then
             echo
             echo "${R}✘ apt would also remove package(s) this script did not install:${N}"
@@ -399,7 +402,7 @@ do_uninstall() {
     done
     for p in "${remove[@]}"; do args+=("$p-"); done
     if [[ ${#args[@]} -gt 0 ]]; then
-        mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "") || true)
+        mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "" | native_names) || true)
         [[ ${#unexpected[@]} -eq 0 ]] || { list_block "${unexpected[@]}"; die "apt would also remove the package(s) above, which this script did not install: stopping. Files and repos are already undone; packages are unchanged"; }
         apt-get install -y --purge --allow-downgrades --allow-change-held-packages "${args[@]}"
         ok "packages removed / restored"
