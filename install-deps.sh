@@ -218,7 +218,7 @@ ofed_diagnose() {
     OFED_DIAG=ok OFED_DIAG_MSG=""
     if [[ $f != */updates/* ]]; then
         OFED_DIAG=missing
-        OFED_DIAG_MSG="OFED's kernel modules aren't installed for kernel $KVER (ib_core on disk is the inbox one: ${f:-not found}), e.g. after a kernel upgrade. Fix: dkms autoinstall -k $KVER, rebuild nvidia/nvidia-fs against it, update-initramfs, reboot. If the OFED build fails, $KVER isn't in this DOCA release's support matrix"
+        OFED_DIAG_MSG="OFED's kernel modules aren't installed for kernel $KVER (ib_core on disk is the inbox one: ${f:-not found}), e.g. after a kernel upgrade. $(ofed_kmod_reason)"
     elif [[ -z $loaded ]]; then
         OFED_DIAG=notloaded
     elif [[ $loaded != "$on" ]]; then
@@ -235,6 +235,40 @@ ofed_diagnose() {
     elif ! grep -q ' ib_register_peer_memory_client' /proc/kallsyms 2>/dev/null; then
         OFED_DIAG=nosym
         OFED_DIAG_MSG="OFED's ib_core is loaded but doesn't export ib_register_peer_memory_client: this OFED build has no peer-memory support. Use DMA-BUF (open GPU modules) or a DOCA-OFED/MLNX_OFED build with peer memory"
+    fi
+}
+
+# Newest DKMS build log of a module for $KVER. DKMS < 3.1 keeps it at <mod>/<ver>/build/make.log,
+# newer DKMS (DOCA-OFED pulls in >= 3.4) at <mod>/<ver>/<kver>/<arch>/log/make.log.
+dkms_log() {
+    local l
+    # shellcheck disable=SC2012  # fixed-format paths
+    l=$(ls -t /var/lib/dkms/"$1"/*/"$KVER"/*/log/make.log /var/lib/dkms/"$1"/*/build/make.log 2>/dev/null | head -1 || true)
+    echo "$l"
+}
+# Why OFED's kernel modules aren't there for $KVER, with what to do about it.
+ofed_kmod_reason() {
+    local st log other
+    st=$(dkms status mlnx-ofed-kernel 2>/dev/null || true)
+    if [[ -z $st ]]; then
+        # shellcheck disable=SC2012  # fixed-format paths
+        other=$(ls -d /lib/modules/*/updates/dkms/ib_core.ko* 2>/dev/null | cut -d/ -f4 | sort -u | paste -sd' ' || true)
+        local pre utils
+        pre=$(installed_matching 'mlnx-ofed-kernel-modules*' | paste -sd' ' || true)
+        utils=$(pkg_version mlnx-ofed-kernel-utils || true)
+        if pkg_installed mlnx-ofed-kernel-dkms; then
+            echo "mlnx-ofed-kernel-dkms is installed but not registered with DKMS${other:+ (OFED modules exist only for: $other)}. Reinstall it: apt install --reinstall mlnx-ofed-kernel-dkms"
+        elif [[ -n $pre ]]; then
+            echo "OFED's kernel modules come from a prebuilt package ($pre) built for one kernel${other:+ ($other)}, not DKMS, so nothing rebuilds them for $KVER. Rebuild that package for $KVER (mlnxofedinstall --add-kernel-support / DOCA's doca-kernel-support), or switch to DKMS: apt install mlnx-ofed-kernel-dkms${utils:+=$utils} from the DOCA repo"
+        else
+            echo "OFED's kernel part isn't installed (no mlnx-ofed-kernel-dkms; no DKMS entry for it)${other:+, OFED modules exist only for: $other}. Install it from the DOCA repo, matching your OFED userspace${utils:+ ($utils)}: apt install mlnx-ofed-kernel-dkms${utils:+=$utils}, then rebuild nvidia (dkms install --force nvidia/<ver> -k $KVER), update-initramfs -u, reboot"
+        fi
+    elif [[ ! -e /lib/modules/$KVER/build ]]; then
+        echo "No kernel headers for $KVER (/lib/modules/$KVER/build is missing), so DKMS can't build OFED for it. Install linux-headers-$KVER and re-run"
+    elif log=$(dkms_log mlnx-ofed-kernel); [[ -n $log ]]; then
+        echo "The DKMS build of mlnx-ofed-kernel for $KVER failed; usually $KVER isn't in DOCA $DOCA_REPO's support matrix. Log: $log"
+    else
+        echo "dkms status: $(paste -sd';' <<<"$st"). No build log for $KVER: run 'dkms install mlnx-ofed-kernel/<version> -k $KVER' to see the error"
     fi
 }
 
@@ -822,9 +856,14 @@ do_initramfs() {
 }
 
 do_ofed_kmods() {
-    dkms autoinstall -k "$KVER" || warn "dkms autoinstall reported errors (see /var/lib/dkms/*/build/make.log)"
-    [[ $(modinfo -k "$KVER" -F filename ib_core 2>/dev/null) == */updates/* ]] \
-        || die "OFED's ib_core still isn't installed for $KVER: is the kernel in DOCA $DOCA_REPO's support matrix? Check: dkms status; /var/lib/dkms/mlnx-ofed-kernel/*/build/make.log"
+    local out=/var/log/gpu-direct-tests-dkms-$KVER.log
+    dkms autoinstall -k "$KVER" >"$out" 2>&1 || warn "dkms autoinstall reported errors (output: $out)"
+    if [[ $(modinfo -k "$KVER" -F filename ib_core 2>/dev/null) != */updates/* ]]; then
+        local log; log=$(dkms_log mlnx-ofed-kernel)
+        tail -15 "$out" | sed 's/^/      /'
+        [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
+        die "OFED's ib_core still isn't installed for $KVER. $(ofed_kmod_reason)"
+    fi
     do_dkms_rebuild
     do_initramfs
 }
@@ -853,7 +892,7 @@ do_cuda() {
     apt_update
     apt-cache show "cuda-toolkit-$CUDA_VERSION" >/dev/null 2>&1 || die "cuda-toolkit-$CUDA_VERSION not in the CUDA repo (see --cuda)"
     apt_install "${CUDA_PKGS[@]}" \
-        || die "CUDA/GDS install failed. nvidia-fs-dkms needs the driver's DKMS sources; see /var/lib/dkms/nvidia-fs/*/build/make.log"
+        || die "CUDA/GDS install failed. nvidia-fs-dkms needs the driver's DKMS sources; see /var/lib/dkms/nvidia-fs/*/build/make.log or /var/lib/dkms/nvidia-fs/*/$KVER/*/log/make.log"
     hold nvidia-fs nvidia-fs-dkms
 }
 
