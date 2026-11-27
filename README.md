@@ -63,6 +63,57 @@ Example output (abridged):
 Exit codes: `0` no failures, `1` at least one FAIL, `2` usage error. All command output goes to
 `./gdcheck-<host>-<timestamp>/`.
 
+## Testing on a single VM or node
+
+Everything except the two-VM test runs on one machine. The loopback tests send data out of
+the NIC and back in. That still exercises the path that matters, especially in a VM: the NIC
+reading and writing GPU memory directly across PCIe (and the host IOMMU). What a loopback
+can't show is the network between machines or real wire bandwidth; use
+`tools/gdr-vm-test.sh` / `tools/gdr-perftest-2node.sh` for that.
+
+**1. Checker.** `ib_write_bw --use_cuda` loopback (and `--use_cuda_dmabuf`) through one NIC,
+plus all the config checks. In a VM, ACS is skipped (check it on the hypervisor).
+
+```bash
+sudo ./gdcheck.sh --only gdr                    # GPUDirect RDMA only
+sudo ./gdcheck.sh --only gdr -d mlx5_2 -g 0     # pick the NIC / GPU
+```
+
+With 2 or more GPUs and nccl-tests installed it also runs NCCL and checks for `GDRDMA`.
+
+**2. Data-integrity loopback** (most useful in a VM). perftest only measures speed, so it can't
+show RDMA writes into GPU memory being dropped. [`tools/gdr-verify.c`](tools/gdr-verify.c)
+checks every byte:
+
+```bash
+gcc -O2 -o /tmp/gdr-verify tools/gdr-verify.c -I/usr/local/cuda/include \
+    -L/usr/local/cuda/lib64/stubs -lcuda -libverbs
+
+sudo /tmp/gdr-verify -d mlx5_0 -m gpu -g 0 &            # server
+sudo /tmp/gdr-verify -d mlx5_0 -m gpu -g 0 127.0.0.1    # client
+```
+
+It should end with `RESULT write=OK read=OK`; a failure reports how many words never arrived.
+
+- RoCE (Ethernet): add `-x <gid index>` on both sides, using the RoCE v2 IPv4 GID (`show_gids`, or
+  `grep -l 'RoCE v2' /sys/class/infiniband/mlx5_0/ports/1/gid_attrs/types/*` and pick the index whose
+  `ports/1/gids/<index>` starts with `0000:0000:0000:0000:0000:ffff:`).
+- `--dmabuf` tests DMA-BUF registration instead of `nvidia_peermem`.
+- To narrow a failure down, run one side with `-m host`: if host↔host works and GPU doesn't,
+  the GPU↔NIC peer-to-peer path is the problem.
+- With two GPUs, use `-g 0` for the server and `-g 1` for the client.
+
+**3. GDS on Weka** (needs a Weka mount):
+
+```bash
+/usr/local/cuda/gds/tools/gdscheck -p                      # expect WekaFS : Supported
+sudo ./gdcheck.sh --only gds                               # asks which Weka mount if several
+sudo ./tools/gds-bench.sh -D /mnt/weka/<dir> --strict -g 0 # GDS vs CPU bounce-buffer sweep
+```
+
+**4. Quick looks:** `nvidia-smi topo -m` (GPU↔NIC distance as this machine sees it) and
+`nvidia-smi -q -d MEMORY | grep -A3 BAR1` (BAR1 size).
+
 ## What gets checked
 
 **Platform**: root, bare metal vs VM, Secure Boot, `memlock` ulimit.
