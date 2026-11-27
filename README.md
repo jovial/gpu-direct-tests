@@ -25,7 +25,13 @@ ssh gpu-node
 sudo ./gpu-direct-tests/install-deps.sh --dry-run   # what would be installed/changed
 sudo ./gpu-direct-tests/install-deps.sh             # shows the plan again and asks before applying
 sudo ./gpu-direct-tests/gdcheck.sh                  # finds the wekafs mounts, asks which to test if several
+sudo ./gpu-direct-tests/install-deps.sh --uninstall # undo what install-deps.sh changed (plan + confirm)
 ```
+
+`install-deps.sh` records every change it makes in `/var/lib/gpu-direct-tests/install-state`
+(packages added/upgraded/removed, holds, files written with backups of originals, services).
+`--uninstall` undoes exactly those, keeps files you edited since, and stops if apt would remove
+anything the script didn't install.
 
 `gdcheck.sh` checks every wekafs mount (UDP mode, read-only, writable, free space) and runs the GDS
 I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test files always go in a new

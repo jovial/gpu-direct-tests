@@ -16,6 +16,10 @@
 #
 # The Weka client isn't installed here: mounting from the backends installs it
 # (see docs/weka-gds-setup.md section 3).
+#
+# Every change an apply makes is recorded in /var/lib/gpu-direct-tests/install-state
+# (packages added/upgraded/removed, holds, files written with backups of originals,
+# services enabled), and --uninstall undoes exactly those, after showing a plan.
 
 set -euo pipefail
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
@@ -38,6 +42,10 @@ HOLD=1
 FORCE_DKMS=0
 ASSUME_YES=0
 DRY_RUN=0
+UNINSTALL=0
+STATE_DIR=/var/lib/gpu-direct-tests
+STATE=$STATE_DIR/install-state
+BACKUP_DIR=$STATE_DIR/backup
 
 usage() {
     cat <<EOF
@@ -48,6 +56,8 @@ what it would install or change, and asks for confirmation before doing it.
 
   -y, --yes             Don't ask for confirmation
   -n, --dry-run         Only show the plan (doesn't need root)
+  --uninstall           Undo the changes recorded by earlier runs of this script
+                        ($STATE): shows the plan and asks first
 
 Versions:
   --driver-branch N     NVIDIA driver branch if a driver must be installed (default: $DRIVER_BRANCH)
@@ -74,10 +84,12 @@ Steps (all considered by default except --iommu-pt):
 EOF
 }
 
+ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
     case $1 in
         -y|--yes)           ASSUME_YES=1; shift ;;
         -n|--dry-run)       DRY_RUN=1; shift ;;
+        --uninstall)        UNINSTALL=1; shift ;;
         --driver-branch)    DRIVER_BRANCH=$2; shift 2 ;;
         --cuda)             CUDA_VERSION=${2/./-}; shift 2 ;;
         --doca-repo)        DOCA_REPO=$2; shift 2 ;;
@@ -128,6 +140,69 @@ hold() { [[ $HOLD -eq 1 ]] || return 0; apt-mark hold "$@" >/dev/null 2>&1 && in
 perftest_help() { "$1" --help 2>&1 || true; }   # perftest exits 1 on --help: never pipe it under pipefail
 perftest_has_cuda() { grep -q -- '--use_cuda' <<<"$(perftest_help "$1")"; }
 
+# ------------------------------------------------------------ state record ---
+# What apply changes is appended to $STATE so --uninstall can undo exactly that.
+#   RUN <date> <args>             start of an apply
+#   PKG_NEW <pkg> <ver>           package that wasn't installed before
+#   PKG_CHANGED <pkg> <old> <new> package upgraded/downgraded by the run
+#   PKG_REMOVED <pkg> <old>       package the run removed (e.g. replaced by DOCA's)
+#   HOLD <pkg>                    apt-mark hold added by the run
+#   FILE_NEW <path>               file created; FILE_REPLACED <path>: original saved under $BACKUP_DIR
+#   FILE_SUM <path> <sum>         what the run left in the file (later edits by hand are kept)
+#   SERVICE_ENABLED <unit>  DIR_NEW <dir>  DKMS_REBUILT
+record() { mkdir -p "$STATE_DIR"; printf '%s\n' "$*" >>"$STATE"; }
+TOUCHED=()
+file_sum() {
+    if [[ -L $1 ]]; then echo "link:$(readlink "$1")"
+    elif [[ -f $1 ]]; then sha256sum "$1" | cut -c1-64
+    else echo missing; fi
+}
+# Call before creating or overwriting a file: records it as new, or saves the original once.
+track_file() {
+    local f=$1
+    TOUCHED+=("$f")
+    if [[ -f $STATE ]] && awk -v f="$f" '($1 == "FILE_NEW" || $1 == "FILE_REPLACED") && $2 == f {x = 1} END {exit !x}' "$STATE"; then
+        return 0
+    fi
+    if [[ -e $f || -L $f ]]; then
+        mkdir -p "$BACKUP_DIR$(dirname "$f")"
+        cp -a "$f" "$BACKUP_DIR$f"
+        record "FILE_REPLACED $f"
+    else
+        record "FILE_NEW $f"
+    fi
+}
+write_file() { track_file "$1"; mkdir -p "$(dirname "$1")"; cat >"$1"; }   # write_file PATH < content
+track_dir() {
+    [[ -e $1 ]] && return 0
+    if ! { [[ -f $STATE ]] && grep -qxF "DIR_NEW $1" "$STATE"; }; then record "DIR_NEW $1"; fi
+}
+pkg_snapshot() {   # "<pkg> <version>" for every installed package, sorted
+    dpkg-query -W -f='${db:Status-Status} ${binary:Package} ${Version}\n' 2>/dev/null | awk '$1 == "installed" {print $2, $3}' | sort -u
+}
+SNAP_DIR=""
+start_recording() {
+    SNAP_DIR=$(mktemp -d)
+    pkg_snapshot >"$SNAP_DIR/pkgs"
+    apt-mark showhold 2>/dev/null | sort -u >"$SNAP_DIR/holds"
+    record "RUN $(date -Is) $PROG $*"
+}
+# Runs on exit (also after a failure), so partial installs can be undone too.
+finish_recording() {
+    [[ -n $SNAP_DIR && -d $SNAP_DIR ]] || return 0
+    local p old new f
+    pkg_snapshot >"$SNAP_DIR/pkgs.after"
+    while read -r p old new; do
+        if [[ $old == NONE ]]; then record "PKG_NEW $p $new"
+        elif [[ $new == NONE ]]; then record "PKG_REMOVED $p $old"
+        elif [[ $old != "$new" ]]; then record "PKG_CHANGED $p $old $new"; fi
+    done < <(join -a1 -a2 -e NONE -o 0,1.2,2.2 "$SNAP_DIR/pkgs" "$SNAP_DIR/pkgs.after")
+    while read -r p; do [[ -n $p ]] && record "HOLD $p"; done < <(apt-mark showhold 2>/dev/null | sort -u | comm -13 "$SNAP_DIR/holds" -)
+    for f in "${TOUCHED[@]}"; do record "FILE_SUM $f $(file_sum "$f")"; done
+    rm -rf "$SNAP_DIR"
+    SNAP_DIR=""
+}
+
 # Plan: parallel arrays of description / function to run
 PLAN_DESC=() PLAN_FN=() HAVE=()
 plan() { PLAN_DESC+=("$1"); PLAN_FN+=("$2"); }
@@ -147,6 +222,178 @@ DOCA_URL=https://linux.mellanox.com/public/repo/doca/$DOCA_REPO/ubuntu$VERSION_I
 
 if [[ -d /sys/firmware/efi ]] && command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then
     warn "Secure Boot is enabled: DKMS modules (OFED, nvidia, nvidia-fs) must be signed with an enrolled MOK, or they won't load"
+fi
+
+# ============================================================= UNINSTALL ===
+list_block() { [[ $# -gt 0 ]] && printf '%s\n' "$@" | sort | paste -sd' ' | fold -s -w 96 | sed 's/^/          /'; return 0; }
+# Packages apt would remove for these install args (simulation only)
+apt_sim_removals() {
+    apt-get -s install --purge --allow-downgrades --allow-change-held-packages "$@" 2>/dev/null \
+        | awk '$1 == "Remv" || $1 == "Purg" {print $2}' | sort -u
+}
+repo_has_version() { apt-cache madison "$1" 2>/dev/null | awk -F'|' -v v="$2" '{gsub(/ /, "", $2)} $2 == v {x = 1} END {exit !x}'; }
+
+do_uninstall() {
+    if [[ ! -f $STATE ]]; then
+        echo "Nothing recorded in $STATE: no changes from this script to undo."
+        echo "(Changes made by runs from before $PROG recorded them can't be undone automatically.)"
+        exit 0
+    fi
+    local t a b c p f cur rec d
+    # The first record for a package/file is its state before any run of this script.
+    declare -A ORIG=() FKIND=() FSUM=() HELD=() SVC=() DIRS=()
+    local dkms_rebuilt=0 forder=()
+    while read -r t a b c; do
+        case $t in
+            PKG_NEW)                 [[ -v "ORIG[$a]" ]] || ORIG[$a]=NONE ;;
+            PKG_CHANGED|PKG_REMOVED) [[ -v "ORIG[$a]" ]] || ORIG[$a]=$b ;;
+            HOLD)                    HELD[$a]=1 ;;
+            FILE_NEW|FILE_REPLACED)  [[ -v "FKIND[$a]" ]] || { FKIND[$a]=$t; forder+=("$a"); } ;;
+            FILE_SUM)                FSUM[$a]=$b ;;
+            SERVICE_ENABLED)         SVC[$a]=1 ;;
+            DIR_NEW)                 DIRS[$a]=1 ;;
+            DKMS_REBUILT)            dkms_rebuilt=1 ;;
+        esac
+    done <"$STATE"
+    : "$c"
+
+    local remove=() restore=() unhold=() rmfiles=() restorefiles=() keepfiles=() svcs=() dirs=() grub=0
+    for p in "${!ORIG[@]}"; do
+        cur=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$p" 2>/dev/null | awk '$1 == "installed" {print $2}' || true)
+        if [[ ${ORIG[$p]} == NONE ]]; then
+            [[ -n $cur ]] && remove+=("$p")
+        elif [[ $cur != "${ORIG[$p]}" ]]; then
+            restore+=("$p=${ORIG[$p]}")
+        fi
+    done
+    for p in "${!HELD[@]}"; do apt-mark showhold 2>/dev/null | grep -qxF "$p" && unhold+=("$p"); done
+    for f in "${forder[@]}"; do
+        cur=$(file_sum "$f"); rec=${FSUM[$f]:-}
+        [[ ${FKIND[$f]} == FILE_NEW && $cur == missing ]] && continue
+        if [[ -n $rec && $cur != missing && $cur != "$rec" ]]; then
+            keepfiles+=("$f")         # changed by hand since: leave it
+            continue
+        fi
+        if [[ ${FKIND[$f]} == FILE_NEW ]]; then rmfiles+=("$f"); else restorefiles+=("$f"); fi
+        [[ $f == /etc/default/grub* ]] && grub=1
+    done
+    for p in "${!SVC[@]}"; do systemctl is-enabled "$p" >/dev/null 2>&1 && svcs+=("$p"); done
+    for d in "${!DIRS[@]}"; do [[ -e $d ]] && dirs+=("$d"); done
+
+    step "Undo the changes recorded in $STATE"
+    local n=0
+    [[ ${#svcs[@]} -gt 0 ]]         && { n=$((n + 1)); echo "    $n. Disable services it enabled:"; list_block "${svcs[@]}"; }
+    [[ ${#unhold[@]} -gt 0 ]]       && { n=$((n + 1)); echo "    $n. Remove apt holds it added:"; list_block "${unhold[@]}"; }
+    [[ ${#rmfiles[@]} -gt 0 ]]      && { n=$((n + 1)); echo "    $n. Delete files it created (incl. CUDA/DOCA repo, keys and pins):"; list_block "${rmfiles[@]}"; }
+    [[ ${#restorefiles[@]} -gt 0 ]] && { n=$((n + 1)); echo "    $n. Put back the original of files it overwrote (from $BACKUP_DIR):"; list_block "${restorefiles[@]}"; }
+    [[ ${#remove[@]} -gt 0 ]]       && { n=$((n + 1)); echo "    $n. Purge ${#remove[@]} package(s) it installed (incl. dependencies it pulled in):"; list_block "${remove[@]}"; }
+    [[ ${#restore[@]} -gt 0 ]]      && { n=$((n + 1)); echo "    $n. Return ${#restore[@]} package(s) it upgraded/removed to their previous version:"; list_block "${restore[@]}"; }
+    [[ $dkms_rebuilt -eq 1 ]]       && { n=$((n + 1)); echo "    $n. Rebuild the remaining nvidia / nvidia-fs DKMS modules (they were rebuilt against OFED)"; }
+    [[ $grub -eq 1 ]]               && { n=$((n + 1)); echo "    $n. update-grub (kernel cmdline change removed)"; }
+    [[ ${#dirs[@]} -gt 0 ]]         && { n=$((n + 1)); echo "    $n. Delete the source/build directory it created:"; list_block "${dirs[@]}"; }
+    if [[ ${#keepfiles[@]} -gt 0 ]]; then
+        echo "  ${Y}Kept${N} (changed by hand after this script wrote them; remove or restore yourself):"
+        list_block "${keepfiles[@]}"
+        [[ -n $(for f in "${keepfiles[@]}"; do [[ ${FKIND[$f]} == FILE_REPLACED ]] && echo x; done) ]] \
+            && echo "          originals are in $BACKUP_DIR"
+    fi
+    if [[ $n -eq 0 ]]; then
+        echo; echo "${G}Nothing left to undo.${N}"
+        [[ $DRY_RUN -eq 0 ]] && mv "$STATE" "$STATE.undone-$(date +%Y%m%d%H%M%S)"
+        exit 0
+    fi
+
+    # Never take anything else with it: if apt would remove a package this script didn't
+    # install (e.g. something installed later that depends on one of them), stop here.
+    local args=() avail_restore=() unexpected=()
+    for p in "${restore[@]}"; do repo_has_version "${p%%=*}" "${p#*=}" && avail_restore+=("$p"); done
+    args=("${avail_restore[@]}")
+    for p in "${remove[@]}"; do args+=("$p-"); done
+    if [[ ${#args[@]} -gt 0 ]]; then
+        mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "") || true)
+        if [[ ${#unexpected[@]} -gt 0 ]]; then
+            echo
+            echo "${R}✘ apt would also remove package(s) this script did not install:${N}"
+            list_block "${unexpected[@]}"
+            die "Not uninstalling. Remove or keep those yourself first (they depend on packages this script installed), then re-run."
+        fi
+    fi
+    [[ $DRY_RUN -eq 1 ]] && { echo; echo "Dry run: nothing changed."; exit 0; }
+    if [[ $ASSUME_YES -eq 0 ]]; then
+        [[ -t 0 ]] || die "No terminal to confirm on: re-run with --yes to apply, or --dry-run"
+        echo
+        read -r -p "Undo these changes? [y/N] " ans
+        [[ $ans =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Aborted: nothing changed."; exit 1; }
+    fi
+
+    PHASE=apply
+    set -E
+    trap 'echo "${R}✘ Failed (exit $?) at line $LINENO: $BASH_COMMAND${N}" >&2' ERR
+    for p in "${svcs[@]}"; do systemctl disable "$p" >/dev/null 2>&1 || warn "Could not disable $p"; done
+    [[ ${#unhold[@]} -gt 0 ]] && apt-mark unhold "${unhold[@]}" >/dev/null
+    # cuda-keyring owns the CUDA repo list: drop it with the other repo files, before apt-get update
+    local keep=()
+    for p in "${remove[@]}"; do
+        if [[ $p == cuda-keyring ]]; then dpkg --purge cuda-keyring >/dev/null; else keep+=("$p"); fi
+    done
+    remove=("${keep[@]}")
+    for f in "${rmfiles[@]}"; do rm -f -- "$f"; done
+    for f in "${restorefiles[@]}"; do
+        if [[ -e $BACKUP_DIR$f || -L $BACKUP_DIR$f ]]; then cp -a -- "$BACKUP_DIR$f" "$f"; else warn "No backup of $f found"; fi
+    done
+    ok "services, holds and files undone"
+    apt-get update -qq || warn "apt-get update reported errors"
+
+    # With the CUDA/DOCA repos gone, previous versions come from Ubuntu's archive. If the exact
+    # old version is no longer published, use the newest one that is.
+    args=()
+    for p in "${restore[@]}"; do
+        local name=${p%%=*} ver=${p#*=} alt
+        if repo_has_version "$name" "$ver"; then
+            args+=("$p")
+        else
+            alt=$(apt-cache madison "$name" 2>/dev/null | awk -F'|' 'NR == 1 {gsub(/ /, "", $2); print $2}')
+            if [[ -n $alt ]]; then
+                args+=("$name=$alt"); warn "$name $ver is no longer in any repo: installing $alt instead"
+            else
+                warn "$name: no version available from the remaining repos; left as is"
+            fi
+        fi
+    done
+    for p in "${remove[@]}"; do args+=("$p-"); done
+    if [[ ${#args[@]} -gt 0 ]]; then
+        mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "") || true)
+        [[ ${#unexpected[@]} -eq 0 ]] || { list_block "${unexpected[@]}"; die "apt would also remove the package(s) above, which this script did not install: stopping. Files and repos are already undone; packages are unchanged"; }
+        apt-get install -y --purge --allow-downgrades --allow-change-held-packages "${args[@]}"
+        ok "packages removed / restored"
+    fi
+    if [[ $dkms_rebuilt -eq 1 ]]; then
+        local mod mv
+        for mod in nvidia nvidia-fs; do
+            while read -r mv; do
+                [[ -n $mv ]] || continue
+                info "dkms install --force $mod/$mv -k $KVER"
+                dkms install --force "$mod/$mv" -k "$KVER" || warn "DKMS rebuild of $mod/$mv failed"
+            done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
+        done
+    fi
+    [[ $grub -eq 1 ]] && update-grub
+    for d in "${dirs[@]}"; do rm -rf -- "$d"; done
+    trap - ERR
+
+    local ts; ts=$(date +%Y%m%d%H%M%S)
+    mv "$STATE" "$STATE.undone-$ts"
+    [[ -d $BACKUP_DIR ]] && mv "$BACKUP_DIR" "$BACKUP_DIR.undone-$ts"
+    step "Done"
+    for w in "${WARNINGS[@]}"; do echo "    ${Y}!${N} $w"; done
+    info "Record kept as $STATE.undone-$ts"
+    echo "    ${B}Reboot${N} so the kernel modules match what is installed now."
+}
+
+if [[ $UNINSTALL -eq 1 ]]; then
+    PHASE=uninstall
+    do_uninstall
+    exit 0
 fi
 
 # ================================================================ DETECT ===
@@ -221,6 +468,7 @@ DRV_KO=$(modinfo -k "$KVER" -F filename nvidia 2>/dev/null | head -1 || true)
 DRV_KO_PKG=""
 [[ -n $DRV_KO ]] && DRV_KO_PKG=$(dpkg -S "$DRV_KO" 2>/dev/null | head -1 | cut -d: -f1 || true)
 DRV_VER=$(modinfo -k "$KVER" -F version nvidia 2>/dev/null | head -1 || true)
+[[ -z $DRV_VER ]] && DRV_VER=$(dkms status nvidia 2>/dev/null | sed -nE 's|^nvidia/([0-9.]+).*|\1|p' | head -1 || true)
 DRV_LIC=$(modinfo -k "$KVER" -F license nvidia 2>/dev/null | head -1 || true)
 DRV_KIND=""   # "open" or "proprietary"
 [[ -n $DRV_LIC ]] && { [[ $DRV_LIC == *MIT* ]] && DRV_KIND=open || DRV_KIND=proprietary; }
@@ -245,10 +493,10 @@ elif [[ -n $DRV_KO || -r /proc/driver/nvidia/version ]] || command -v nvidia-smi
         src="package $DRV_KO_PKG, not DKMS"
         fix="Reinstall that package after OFED so its modules are rebuilt against OFED"
     else
-        src="not from a package: probably NVIDIA's .run installer (${DRV_KO:-module file not found for $KVER})"
+        src="no package owns ${DRV_KO:-the module}: probably NVIDIA's .run installer"
         fix="Re-run the same .run installer after OFED is installed (with --dkms so kernel updates rebuild it), or uninstall it (nvidia-uninstall) and let this script install the packaged DKMS driver"
     fi
-    have "NVIDIA driver ${DRV_VER:-$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version 2>/dev/null)} from $src${DRV_KIND:+, $DRV_KIND modules}"
+    have "NVIDIA driver ${DRV_VER:-$(sed -n 's/.*Kernel Module *\([0-9.]*\).*/\1/p' /proc/driver/nvidia/version 2>/dev/null)} ($src${DRV_KIND:+, $DRV_KIND modules})"
     if [[ $OFED_ANY -eq 0 ]]; then
         :   # no OFED: nvidia_peermem isn't usable anyway, DMA-BUF doesn't care how the driver was built
     elif [[ $PEERMEM_OK -eq 1 && $OFED_PLANNED -eq 0 ]]; then
@@ -478,7 +726,7 @@ do_cuda_repo() {
         rm -rf "$tmp"
     fi
     # Prefer NVIDIA's repo over Ubuntu's for driver/CUDA packages (NVIDIA's standard pin file)
-    curl -fsSL -o /etc/apt/preferences.d/cuda-repository-pin-600 "$CUDA_REPO/cuda-ubuntu$UBU.pin"
+    curl -fsSL "$CUDA_REPO/cuda-ubuntu$UBU.pin" | write_file /etc/apt/preferences.d/cuda-repository-pin-600
     APT_UPDATED=0
 }
 
@@ -488,16 +736,17 @@ do_ofed() {
     # older ones (e.g. latest-3.2-LTS) with the 2014 Mellanox key.
     local kr=/usr/share/keyrings/doca-archive-keyring.gpg tmp
     tmp=$(mktemp)
+    track_file "$kr"
     if curl -fsSL -o "$tmp" "${DOCA_URL}doca_keyring.gpg"; then
         if grep -q 'BEGIN PGP' "$tmp"; then gpg --dearmor --yes -o "$kr" "$tmp"; else install -m 644 "$tmp" "$kr"; fi
     else
         curl -fsSL https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub | gpg --dearmor --yes -o "$kr"
     fi
     rm -f "$tmp"
-    echo "deb [signed-by=/usr/share/keyrings/doca-archive-keyring.gpg] $DOCA_URL ./" > /etc/apt/sources.list.d/doca.list
+    echo "deb [signed-by=/usr/share/keyrings/doca-archive-keyring.gpg] $DOCA_URL ./" | write_file /etc/apt/sources.list.d/doca.list
     # The CUDA repo pin (600) would otherwise make its older copies of shared packages
     # (e.g. mft) beat DOCA's; equal priority lets the higher version win.
-    printf 'Package: *\nPin: origin linux.mellanox.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/doca-repository-pin-600
+    printf 'Package: *\nPin: origin linux.mellanox.com\nPin-Priority: 600\n' | write_file /etc/apt/preferences.d/doca-repository-pin-600
     APT_UPDATED=0; apt_update
     apt_install doca-ofed \
         || die "doca-ofed install failed (see apt output above). A DKMS build error usually means kernel $KVER isn't in this DOCA release's support matrix (logs under /var/lib/dkms/); a 'Hash Sum mismatch' is a repo-side problem: retry later or pick another --doca-repo"
@@ -535,7 +784,7 @@ do_cuda() {
 }
 
 do_cuda_profile() {
-    cat > /etc/profile.d/cuda.sh <<'EOF'
+    write_file /etc/profile.d/cuda.sh <<'EOF'
 # Added by gpu-direct-tests/install-deps.sh
 export CUDA_HOME=/usr/local/cuda
 case ":$PATH:" in *:/usr/local/cuda/bin:*) ;; *) export PATH=/usr/local/cuda/bin:/usr/local/cuda/gds/tools:$PATH ;; esac
@@ -552,6 +801,7 @@ do_dkms_rebuild() {
             n=$((n + 1))
         done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
     done
+    [[ $n -gt 0 ]] && record DKMS_REBUILT
     [[ $n -gt 0 ]] || warn "No nvidia / nvidia-fs DKMS modules found to rebuild (dkms status): if the driver isn't DKMS-built, reinstall it after OFED"
     NEED_REBOOT=1
 }
@@ -568,6 +818,7 @@ do_nccl() {
 }
 
 git_checkout() {  # url dir ref
+    track_dir "$SRC_DIR"
     if [[ -d $2/.git ]]; then
         git -C "$2" fetch --tags --quiet origin
     else
@@ -587,8 +838,18 @@ do_perftest() {
         ./configure --prefix=/usr/local CUDA_H_PATH="$CUDA_HOME/include/cuda.h" >configure.out 2>&1 \
             || { tail -30 configure.out; exit 1; }
         make -j"$(nproc)" >make.out 2>&1 || { tail -30 make.out; exit 1; }
-        make install >/dev/null
+        rm -rf stage
+        make install DESTDIR="$PWD/stage" >/dev/null
     ) || die "perftest build failed (see $SRC_DIR/perftest)"
+    # Install from the staging dir file by file, so each file is recorded (and backed up if it existed)
+    local rel f
+    mapfile -t rel < <(cd "$SRC_DIR/perftest/stage" && find . -type f -o -type l)
+    for f in "${rel[@]}"; do
+        f=${f#.}
+        track_file "$f"
+        mkdir -p "$(dirname "$f")"
+        cp -a "$SRC_DIR/perftest/stage$f" "$f"
+    done
     perftest_has_cuda /usr/local/bin/ib_write_bw \
         || die "perftest built without CUDA support: check $SRC_DIR/perftest/configure.out"
     if grep -q -- '--use_cuda_dmabuf' <<<"$(perftest_help /usr/local/bin/ib_write_bw)"; then
@@ -605,18 +866,26 @@ do_nccl_tests() {
     make -C "$SRC_DIR/nccl-tests" -j"$(nproc)" CUDA_HOME="$CUDA_HOME" NCCL_HOME=/usr >"$SRC_DIR/nccl-tests.make.out" 2>&1 \
         || { tail -30 "$SRC_DIR/nccl-tests.make.out"; die "nccl-tests build failed (see $SRC_DIR/nccl-tests.make.out)"; }
     local b
-    for b in "$SRC_DIR"/nccl-tests/build/*_perf; do ln -sf "$b" /usr/local/bin/; done
+    for b in "$SRC_DIR"/nccl-tests/build/*_perf; do
+        track_file "/usr/local/bin/${b##*/}"
+        ln -sf "$b" /usr/local/bin/
+    done
 }
 
-do_modules_load() { printf '%s\n' "$MODS_CONTENT" > /etc/modules-load.d/gpudirect.conf; }
-do_memlock()      { printf '%s\n' "$MEMLOCK_CONTENT" > /etc/security/limits.d/90-memlock.conf; }
-do_persistenced() { systemctl enable nvidia-persistenced >/dev/null 2>&1 || warn "Could not enable nvidia-persistenced"; }
+do_modules_load() { printf '%s\n' "$MODS_CONTENT" | write_file /etc/modules-load.d/gpudirect.conf; }
+do_memlock()      { printf '%s\n' "$MEMLOCK_CONTENT" | write_file /etc/security/limits.d/90-memlock.conf; }
+do_persistenced() {
+    if systemctl enable nvidia-persistenced >/dev/null 2>&1; then
+        record "SERVICE_ENABLED nvidia-persistenced"
+    else
+        warn "Could not enable nvidia-persistenced"
+    fi
+}
 
 do_iommu_pt() {
     # A drop-in: read after /etc/default/grub and the cloud-image drop-ins (e.g. 50-cloudimg-settings.cfg),
     # so it works even where those override GRUB_CMDLINE_LINUX_DEFAULT. Remove the file to undo.
-    mkdir -p /etc/default/grub.d
-    cat > /etc/default/grub.d/99-gpudirect-iommu.cfg <<'EOF'
+    write_file /etc/default/grub.d/99-gpudirect-iommu.cfg <<'EOF'
 # Added by gpu-direct-tests/install-deps.sh: IOMMU passthrough for GPUDirect RDMA / GDS
 GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT iommu=pt"
 EOF
@@ -625,6 +894,8 @@ EOF
     NEED_REBOOT=1
 }
 
+start_recording "${ORIG_ARGS[@]}"
+trap finish_recording EXIT
 for i in "${!PLAN_FN[@]}"; do
     step "$((i + 1))/${#PLAN_FN[@]}. ${PLAN_DESC[$i]}"
     "${PLAN_FN[$i]}"
