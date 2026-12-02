@@ -262,8 +262,26 @@ for f in "${OTHERS[@]}"; do
 done
 [[ ${#OTHERS[@]} -eq 0 ]] && say "  (none found)"
 
-# What the NVIDIA DKMS build says it used
 NV=$(dkms status nvidia -k "$KVER" 2>/dev/null | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
+# When DKMS compiled the installed nvidia-peermem: the identical copy in the DKMS tree ("dkms
+# install" copies from there; the installed file's own date is only that of the last install)
+DKB=""
+for f in /var/lib/dkms/nvidia/*/"$KVER"/*/module/nvidia-peermem.ko*; do
+    [[ -f $f ]] && cmp -s "$f" "$PK" && { DKB=$f; break; }     # the build the installed one is a copy of
+done
+SV_FOR_TIME=""
+for d in /usr/src/ofa_kernel/"$ARCH"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
+    [[ -r $d/Module.symvers ]] && { SV_FOR_TIME=$d/Module.symvers; break; }
+done
+STALE_BUILD=0
+if [[ -n $DKB ]]; then
+    say "NVIDIA DKMS last compiled nvidia-peermem on $(mtime "$DKB") ($DKB)"
+    if [[ -n $SV_FOR_TIME && $DKB -ot $SV_FOR_TIME ]]; then
+        STALE_BUILD=1
+        say "  which is BEFORE OFED's $SV_FOR_TIME ($(mtime "$SV_FOR_TIME")): the installed module is a copy of a pre-OFED build"
+    fi
+fi
+# What the NVIDIA DKMS build says it used
 for f in /var/lib/dkms/nvidia/"${NV:-*}"/build/make.log /var/lib/dkms/nvidia/"${NV:-*}"/"$KVER"/*/log/make.log; do
     [[ -r $f ]] || continue
     say "NVIDIA DKMS build log $f ($(mtime "$f")), lines about OFED:"
@@ -280,7 +298,8 @@ fi
 # ---- verdict
 echo
 echo "${B}Verdict${N}"
-REBUILD="sudo dkms install --force nvidia/${NV:-<version>} -k $KVER && sudo modprobe nvidia_peermem"
+# (build, then install: "dkms install --force" alone reinstalls the old build without compiling)
+REBUILD="sudo dkms build --force nvidia/${NV:-<version>} -k $KVER && sudo dkms install --force nvidia/${NV:-<version>} -k $KVER && sudo modprobe nvidia_peermem"
 ACTION=""
 DISAGREE=0
 grep -q "disagrees about version of symbol $SYM" <<<"${km:-}" && DISAGREE=1
@@ -309,6 +328,16 @@ elif [[ -z $PCRC ]]; then
     bad "nvidia_peermem was built without OFED's peer-memory API (built before OFED was installed)"
     if [[ $UCRC == "$ICRC" ]]; then say "Fix (the build will find OFED's symbols now): $REBUILD"; ACTION=rebuild
     else say "And $USED doesn't match the installed $EXPMOD either: see the Module.symvers list above"; fi
+elif [[ $STALE_BUILD -eq 1 && $PCRC != "$ICRC" ]]; then
+    bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
+    say "DKMS last compiled it before OFED was installed; every 'dkms install --force' since just reinstalled that old build."
+    if [[ -n $UCRC && $UCRC == "$ICRC" ]]; then
+        say "$USED has the installed OFED's version ($ICRC), so compiling it again fixes this: $REBUILD"
+    else
+        note "But $USED has ${UCRC:-no $SYM}, not $ICRC: rebuild anyway, and if it still fails, reinstall mlnx-ofed-kernel-dkms"
+        say "  $REBUILD"
+    fi
+    ACTION=rebuild
 elif [[ $PCRC == "$ICRC" ]]; then
     good "nvidia_peermem matches the installed OFED $EXPMOD ($PCRC)"
     say "So $SYM isn't why it fails. Try: sudo modprobe nvidia_peermem; sudo dmesg | tail"
@@ -332,7 +361,10 @@ else
         say "$USED does match the installed $EXPMOD, but nvidia_peermem was built after it last changed, so the build doesn't read it."
     fi
     say "So every rebuild reproduces the mismatch: the build reads OFED symbols that aren't from the installed OFED."
-    if [[ -n $GOOD_SV && -n $TARGET ]]; then
+    if [[ -n $GOOD_SV && -n $TARGET && $GOOD_SV -ef $TARGET ]]; then
+        say "But $TARGET already has the installed OFED's version, so a real rebuild should pick it up (one that compiles, not just 'dkms install'): $REBUILD"
+        ACTION=rebuild
+    elif [[ -n $GOOD_SV && -n $TARGET ]]; then
         say "$GOOD_SV matches the installed $EXPMOD ($ICRC). Fix:"
         say "  sudo cp -a $TARGET $TARGET.orig"
         say "  sudo cp $GOOD_SV $TARGET"
@@ -366,6 +398,7 @@ if [[ $ACTION == copy ]]; then
     cp "$GOOD_SV" "$dst"
     say "Copied $GOOD_SV to $dst"
 fi
+dkms build --force "nvidia/$NV" -k "$KVER"
 dkms install --force "nvidia/$NV" -k "$KVER"
 if [[ $KVER == "$(uname -r)" ]]; then
     if modprobe nvidia_peermem; then good "nvidia_peermem loaded"; exit 0; fi

@@ -827,7 +827,9 @@ check_gdr() {
                 kmsg=$(kmsg_since "$mark" | grep 'nvidia_peermem:')
                 printf '%s\n' "--- dmesg from this load attempt:" "$kmsg" >>"$LOGDIR/peermem-trial-load.log"
                 if grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client' <<<"$kmsg"; then
-                    hint="It was built against a different ib_core than the loaded OFED one (symbol version mismatch). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms install --force nvidia/$(modinfo -F version nvidia 2>/dev/null) -k $(uname -r); then modprobe nvidia_peermem. (If OFED was upgraded since boot, reboot first: the old ib_core may still be loaded.) If a rebuild doesn't change this, the build isn't using the installed OFED's symbols or a different ib_core is loaded: see $LOGDIR/diag/peermem-build.log"
+                    local nvv
+                    nvv=$(timeout 30 dkms status nvidia -k "$(uname -r)" 2>/dev/null | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
+                    hint="It was built against a different version of the OFED module that exports ib_register_peer_memory_client (ib_core or ib_uverbs). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms build --force nvidia/${nvv:-<version>} -k $(uname -r) then dkms install --force nvidia/${nvv:-<version>} -k $(uname -r) ('dkms install --force' alone only reinstalls the old build). Then modprobe nvidia_peermem. (If OFED was upgraded since boot, reboot first: the old ib_core may still be loaded.) If a rebuild doesn't change this, the build isn't using the installed OFED's symbols or a different ib_core is loaded: see $LOGDIR/diag/peermem-build.log"
                 elif grep -q 'disagrees about version of symbol' <<<"$kmsg"; then
                     hint="It doesn't match a loaded module ($(sed -n 's/.*disagrees about version of symbol \([^ ]*\).*/\1/p' <<<"$kmsg" | head -1)): rebuild the NVIDIA driver DKMS modules for $(uname -r), or reboot if the driver was updated since boot"
                 elif grep -q 'Unknown symbol ib_' <<<"$kmsg"; then
