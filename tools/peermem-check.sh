@@ -12,6 +12,9 @@
 # modules for this kernel and loads nvidia_peermem (after asking).
 #
 # Usage: sudo tools/peermem-check.sh [--fix] [--yes] [-k KERNEL]
+# Keep this script's commands out of shell history, even where the environment turns history
+# on for non-interactive shells (BASH_ENV, exported SHELLOPTS), here and in child shells
+set +o history; unset HISTFILE BASH_ENV ENV; trap - DEBUG
 set -uo pipefail
 
 SYM=ib_register_peer_memory_client

@@ -5,6 +5,9 @@
 # Usage: ./gds-bench.sh -D /mnt/weka/gds-test [-g 0] [-s 2G] [-t "1 4 8 16"] [-i "128K 1M 4M"]
 #                       [--strict]   (copy cufile.json with allow_compat_mode=false)
 # Output: CSV on stdout (also saved to gds-bench-<host>-<time>.csv).
+# Keep this script's commands out of shell history, even where the environment turns history
+# on for non-interactive shells (BASH_ENV, exported SHELLOPTS), here and in child shells
+set +o history; unset HISTFILE BASH_ENV ENV; trap - DEBUG
 set -o pipefail
 
 DIR="" GPU=0 SIZE=2G THREADS="1 4 8 16" IOS="128K 1M 4M" STRICT=0

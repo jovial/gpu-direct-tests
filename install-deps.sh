@@ -20,6 +20,9 @@
 # Every change an apply makes is recorded in /var/lib/gpu-direct-tests/install-state
 # (packages added/upgraded/removed, holds, files written with backups of originals,
 # services enabled), and --uninstall undoes exactly those, after showing a plan.
+# Keep this script's commands out of shell history, even where the environment turns history
+# on for non-interactive shells (BASH_ENV, exported SHELLOPTS), here and in child shells
+set +o history; unset HISTFILE BASH_ENV ENV; trap - DEBUG
 
 set -euo pipefail
 shopt -s extglob   # @(a|b) patterns in [[ ]]

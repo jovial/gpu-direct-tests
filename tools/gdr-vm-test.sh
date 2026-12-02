@@ -21,6 +21,9 @@
 #
 # Needs on both VMs: NVIDIA driver, CUDA (cuda.h), libibverbs-dev, gcc, and for
 # step 3 perftest with CUDA. ../install-deps.sh installs all of them.
+# Keep this script's commands out of shell history, even where the environment turns history
+# on for non-interactive shells (BASH_ENV, exported SHELLOPTS), here and in child shells
+set +o history; unset HISTFILE BASH_ENV ENV; trap - DEBUG
 
 set -o pipefail
 export LC_ALL=C

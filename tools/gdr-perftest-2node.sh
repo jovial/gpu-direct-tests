@@ -14,6 +14,9 @@
 # Options: -d DEV (RDMA device), -g GPU (index), -x GID_INDEX (RoCE),
 #          --dmabuf (use --use_cuda_dmabuf instead of nvidia_peermem),
 #          -s BYTES (message size, default 1048576), -p PORT (TCP base port, default 18600)
+# Keep this script's commands out of shell history, even where the environment turns history
+# on for non-interactive shells (BASH_ENV, exported SHELLOPTS), here and in child shells
+set +o history; unset HISTFILE BASH_ENV ENV; trap - DEBUG
 set -o pipefail
 
 ROLE=${1:-}; shift || true
