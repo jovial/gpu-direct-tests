@@ -299,6 +299,9 @@ ko_modversions() {
     [[ -n $out ]] || out=$(ko_plain "$1" modprobe --dump-modversions 2>/dev/null || true)
     [[ -n $out ]] && printf '%s\n' "$out"
 }
+# The CRC a module exports for SYMBOL (what the kernel compares an importer's against at load
+# time), as 0x%08x, or nothing
+ko_export_crc() { ko_plain "$1" _elf_export_crc "$2" 2>/dev/null || true; }
 # Section "NAME" of ELF file $2: prints "offset size" (decimal), or nothing
 _elf_section() {
     readelf -SW "$2" 2>/dev/null | awk -v n="$1" '{sub(/^ *\[ *[0-9]+\] */, "")} $1 == n {print $4, $5; exit}' \
@@ -385,6 +388,51 @@ peermem_loads() {
 
 # Whether a DKMS rebuild of the driver should fix nvidia_peermem not loading. Tries loading it
 # first (the kernel's verdict beats any static check), then peermem_stale. Sets PEERMEM_STALE_WHY.
+file_mtime() { stat -c %y "$1" 2>/dev/null | cut -d. -f1 || true; }
+# Owner of a module file: its Debian package, or the DKMS module that built it
+module_origin() {
+    local f=$1 pkg d
+    pkg=$(dpkg -S "$f" 2>/dev/null | head -1 | cut -d: -f1 || true)
+    if [[ -n $pkg ]]; then echo "package $pkg $(pkg_version "$pkg" || true)"; return; fi
+    for d in /var/lib/dkms/*/*/"$KVER"/*/module; do
+        [[ -d $d ]] && find "$d" -maxdepth 3 -name "$(basename "${f%%.ko*}").ko*" 2>/dev/null | grep -q . || continue
+        d=${d#/var/lib/dkms/}; echo "DKMS ${d%%/"$KVER"/*} (no package owns it)"; return
+    done
+    echo "no package or DKMS module owns it"
+}
+# What install-deps knows about why nvidia_peermem doesn't load, for the plan output
+PEERMEM_INFO=()
+peermem_report() {
+    local sym=ib_register_peer_memory_client pk ib sv="" d c lsrc dsrc
+    pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
+    [[ -n $pk ]] || { PEERMEM_INFO+=("no nvidia_peermem module for $KVER"); return 0; }
+    c=$(ko_modversions "$pk" | awk -v s="$sym" '$2 == s {print tolower($1); exit}' || true)
+    PEERMEM_INFO+=("nvidia_peermem: $pk ($(file_mtime "$pk"))"
+                   "  expects $sym ${c:-(none, or unreadable)}; from $(module_origin "$pk")")
+    ib=$(ib_core_file)
+    if [[ -n $ib ]]; then
+        c=$(ko_export_crc "$ib" "$sym")
+        PEERMEM_INFO+=("ib_core: $ib ($(file_mtime "$ib"))"
+                       "  exports $sym ${c:-(none, or unreadable)}; from $(module_origin "$ib")")
+        lsrc=$(cat /sys/module/ib_core/srcversion 2>/dev/null || true)
+        dsrc=$(modinfo -F srcversion "$ib" 2>/dev/null || true)
+        if [[ -z $lsrc ]]; then PEERMEM_INFO+=("  (ib_core isn't loaded)")
+        elif [[ $lsrc == "$dsrc" ]]; then PEERMEM_INFO+=("  the loaded ib_core is this file")
+        else PEERMEM_INFO+=("  the loaded ib_core is NOT this file (srcversion $lsrc vs $dsrc)"); fi
+    fi
+    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default \
+             /var/lib/dkms/mlnx-ofed-kernel; do
+        if [[ -d $d ]]; then sv=$d/Module.symvers; break; fi
+    done
+    if [[ -n $sv ]]; then
+        c=$(awk -v s="$sym" '$2 == s {print tolower($1); exit}' "$sv" 2>/dev/null || true)
+        if [[ -n $c ]]; then PEERMEM_INFO+=("OFED Module.symvers a rebuild uses: $sv has $c")
+        else PEERMEM_INFO+=("OFED Module.symvers a rebuild uses: $sv (no $sym, or missing)"); fi
+    else
+        PEERMEM_INFO+=("no OFED Module.symvers for a rebuild to use (/usr/src/ofa_kernel missing)")
+    fi
+    PEERMEM_INFO+=("(tools/peermem-check.sh shows more, and checks the initramfs copy)")
+}
 # Fingerprint of an nvidia_peermem build and what it was built against: the module, the OFED
 # ib_core and the OFED Module.symvers NVIDIA's build takes symbols from (first that exists)
 peermem_build_fp() {
@@ -1094,6 +1142,9 @@ if [[ $FORCE_DKMS -eq 0 && ${PEERMEM_SYMVERS_BAD:-0} -eq 1 ]]; then
     warn "nvidia_peermem won't load and a rebuild won't fix it: $PEERMEM_SYMVERS_DETAIL. The OFED Module.symvers the NVIDIA build uses isn't from the installed OFED. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
 fi
 [[ $FORCE_DKMS -eq 1 ]] && plan "Rebuild nvidia + nvidia-fs DKMS modules for $KVER against OFED ($info_rebuild)" do_dkms_rebuild
+if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem && $PEERMEM_TRIAL_OK -eq 0 ]]; then
+    peermem_report
+fi
 
 # ---- 5. NCCL
 if [[ $DO_NCCL -eq 1 ]]; then
@@ -1225,6 +1276,10 @@ step "Ubuntu $VERSION_ID, kernel $KVER, CUDA $CUDA_DOT, driver branch $DRIVER_BR
 if [[ ${#HAVE[@]} -gt 0 ]]; then
     echo "  Already in place (no change):"
     for h in "${HAVE[@]}"; do echo "    ${G}✔${N} $h"; done
+fi
+if [[ ${#PEERMEM_INFO[@]} -gt 0 ]]; then
+    echo "  nvidia_peermem doesn't load:"
+    for h in "${PEERMEM_INFO[@]}"; do echo "    $h"; done
 fi
 if [[ ${#WARNINGS[@]} -gt 0 ]]; then
     echo "  Notes:"
