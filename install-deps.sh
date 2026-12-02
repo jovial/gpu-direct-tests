@@ -258,6 +258,41 @@ ofed_diagnose() {
     fi
 }
 
+# Returns 0, with PEERMEM_STALE_WHY set, if the nvidia_peermem built for $KVER can't load
+# against OFED's ib_core: its symbol version (CRC) for ib_register_peer_memory_client doesn't
+# match OFED's (built before OFED, or against another OFED version), or it doesn't use the
+# peer-memory API at all. Rebuilding the nvidia DKMS module with OFED installed fixes both.
+peermem_stale() {
+    local ko mv crc sv found=0
+    PEERMEM_STALE_WHY=""
+    ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
+    [[ -n $ko && -r $ko ]] || return 1
+    mv=$(modprobe --dump-modversions "$ko" 2>/dev/null || true)
+    [[ -n $mv ]] || return 1          # can't read its symbol versions: don't guess
+    crc=$(awk '$2 == "ib_register_peer_memory_client" {print tolower($1); exit}' <<<"$mv")
+    if [[ -z $crc ]]; then
+        PEERMEM_STALE_WHY="was built without OFED's peer-memory API (before OFED was installed)"
+        return 0
+    fi
+    # The kernel's own verdict, if nvidia_peermem's most recent load attempt was rejected
+    if dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2 | grep -q 'disagrees about version of symbol'; then
+        PEERMEM_STALE_WHY="was built against a different ib_core than the loaded OFED one (dmesg: 'disagrees about version of symbol ib_register_peer_memory_client')"
+        return 0
+    fi
+    # Otherwise compare with the CRC in OFED's Module.symvers (where NVIDIA's build takes it from)
+    for sv in /usr/src/ofa_kernel/*/"$KVER"/Module.symvers /usr/src/ofa_kernel/"$KVER"/Module.symvers \
+              /usr/src/ofa_kernel/default/Module.symvers; do
+        [[ -r $sv ]] || continue
+        found=1
+        awk -v c="$crc" '$2 == "ib_register_peer_memory_client" && tolower($1) == c {m = 1} END {exit !m}' "$sv" && return 1
+    done
+    if [[ $found -eq 1 ]]; then
+        PEERMEM_STALE_WHY="was built against a different OFED (its ib_register_peer_memory_client symbol version $crc isn't in OFED's Module.symvers)"
+        return 0
+    fi
+    return 1
+}
+
 # ib_core module file for $KVER: what modprobe would load, or else an OFED copy on disk
 # (OFED installs under /lib/modules/<kver>/updates or extra) if the module index can't resolve it.
 ib_core_file() {
@@ -801,6 +836,11 @@ if [[ -n $DRV_DKMS && $OFED_PLANNED -eq 1 ]]; then
 elif [[ -r /proc/driver/nvidia-fs/stats && $OFED_PRESENT -eq 1 ]] && grep -qi 'PeerDirect Supported: *False' /proc/driver/nvidia-fs/stats; then
     FORCE_DKMS=1
     info_rebuild="nvidia-fs was built without PeerDirect (built before OFED)"
+elif [[ -n $DRV_DKMS && $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem && ${OFED_DIAG:-} != missing ]] && peermem_stale; then
+    # (OFED_DIAG=missing already plans do_ofed_kmods, which rebuilds the driver too)
+    FORCE_DKMS=1
+    warn "nvidia_peermem $PEERMEM_STALE_WHY, so 'modprobe nvidia_peermem' fails with 'Invalid argument'"
+    info_rebuild="nvidia_peermem doesn't match OFED's ib_core"
 else
     info_rebuild="requested with --rebuild-dkms"
 fi
@@ -1236,7 +1276,15 @@ for m in nvidia "${MODS[@]}"; do
         ok "$m loaded"
     else
         msg=$(modprobe "$m" 2>&1 | tail -1 || true)
-        if [[ $m == nvidia_peermem && $NEED_REBOOT -eq 0 ]]; then
+        if [[ $m == nvidia_peermem ]] && peermem_stale; then
+            # A DKMS rebuild doesn't need a reboot for nvidia_peermem (the loaded nvidia module is the
+            # same version), so still failing after one means the build used the wrong OFED symbols.
+            if [[ $FORCE_DKMS -eq 1 ]]; then
+                warn "nvidia_peermem did not load ($msg): even after the rebuild it $PEERMEM_STALE_WHY. The build took its OFED symbols from /usr/src/ofa_kernel (x86_64/$KVER, $KVER or default, first found): check that is the installed OFED version's, e.g. reinstall mlnx-ofed-kernel-dkms, then re-run with --rebuild-dkms"
+            else
+                warn "nvidia_peermem did not load ($msg): it $PEERMEM_STALE_WHY. Re-run with --rebuild-dkms"
+            fi
+        elif [[ $m == nvidia_peermem && $NEED_REBOOT -eq 0 ]]; then
             ofed_diagnose
             warn "nvidia_peermem did not load ($msg)${OFED_DIAG_MSG:+: $OFED_DIAG_MSG}"
         else

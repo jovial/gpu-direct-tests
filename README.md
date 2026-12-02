@@ -39,6 +39,11 @@ I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test file
 
 Between two VMs: `tools/gdr-vm-test.sh --peer <other-vm>` (see [docs/vm-gdr.md](docs/vm-gdr.md)).
 
+VMware ESXi host side: copy `tools/esxi-gdcheck.sh` and `gdcheck.sh` to the host and run
+`sh esxi-gdcheck.sh [--vm NAME]` in the ESXi shell. It reads (never changes) the vGPU Manager,
+graphics mode, PCIe placement, ATS and each GPU VM's vGPU profile and P2P settings, and makes a
+redacted bundle the same way as `gdcheck.sh`. See [docs/blockers.md](docs/blockers.md#nvidia-vgpu).
+
 Each node has its own `cufile.json` and PCIe topology, so run the checker on every node.
 
 Every run writes `gdcheck-<host>-<time>/` (command logs, a plain-text `gdcheck-report.txt`, and

@@ -14,6 +14,9 @@ Each `gdcheck.sh` failure prints a hint pointing to one of these.
 | `modprobe nvidia_peermem`: `Invalid argument` | Driver built against inbox ib_core (no peer-memory API) | Install DOCA-OFED, **then** reinstall/rebuild the NVIDIA driver |
 | nvidia-fs stats: `Mellanox PeerDirect Supported: False` | nvidia-fs built before OFED was installed | `dkms autoinstall` / reinstall `nvidia-fs-dkms` after OFED |
 | Modules won't load, `Key was rejected by service` | Secure Boot | Sign DKMS modules with an enrolled MOK, or disable Secure Boot |
+| dmesg: `nvidia_peermem: disagrees about version of symbol ib_register_peer_memory_client` | nvidia_peermem was built before OFED, or against a different OFED version than the one loaded | `install-deps.sh` (plans the rebuild), or `dkms install --force nvidia/<ver> -k $(uname -r)`, then `modprobe nvidia_peermem` |
+| perftest: `DMA-BUF is not supported on this GPU` | CUDA doesn't offer DMA-BUF for this GPU (typical for [vGPU](#nvidia-vgpu)) | Use `nvidia_peermem` |
+| dmesg: `nvfs_pin_gpu_pages ... Error ret -22 invoking nvidia_p2p_get_pages_persistent`; cuFile: `nvfs internal driver error` | The NVIDIA driver refuses to pin GPU memory for P2P, so no GDS I/O can work | On a [vGPU](#nvidia-vgpu): host side. Otherwise: BAR1 size, nvidia-fs built for this driver |
 | `nvidia_peermem` fails even with DOCA-OFED installed | Ubuntu's prebuilt signed driver modules (`linux-modules-nvidia-*`) were built against the inbox `ib_core` | Use the DKMS driver (`nvidia-dkms-<ver>-server-open`) so it rebuilds against OFED |
 | Low GDR bandwidth, works | GPU and NIC on different sockets (`SYS`/`NODE`), or ACS on | Use the nearest NIC; disable ACS |
 | cuFile errors registering buffers | memlock limit | `memlock unlimited` |
@@ -69,6 +72,29 @@ GPUDirect inside a VM is possible but awkward. Test it with `tools/gdr-vm-test.s
 - ATS on the NIC VF and GPU helps. Without it, P2P DMA goes through the host IOMMU.
 - NVIDIA officially supports GDS in VMs only for specific configurations. Check the GDS
   release notes. Bare metal is far easier.
+
+## NVIDIA vGPU
+
+A vGPU (`nvidia-smi -q`: `Virtualization Mode : VGPU`; profile names like `L40S-48Q` or
+`-48C`) is a slice of the GPU handed out by the NVIDIA vGPU Manager on the hypervisor.
+It isn't a passed-through PCIe device, so the guest can't set up GPUDirect alone:
+
+- DMA-BUF is usually not offered (perftest: `DMA-BUF is not supported on this GPU`), so
+  GPUDirect RDMA needs `nvidia_peermem`.
+- Pinning GPU memory for P2P (`nvidia_p2p_get_pages*`, used by both `nvidia_peermem` and
+  nvidia-fs) only works if the vGPU release supports GPUDirect for this hypervisor and
+  profile, and the host allows P2P between the vGPU and the NIC VF. Otherwise it fails
+  with EINVAL and both GPUDirect RDMA and GDS fail.
+- Check the NVIDIA vGPU release notes and user guide for your vGPU branch (search for
+  "GPUDirect") for supported hypervisors, profiles and GPUs. Compute (`-C`) profiles and
+  whole-GPU profiles are the likeliest to be supported.
+- Host side: `tools/esxi-gdcheck.sh` (run on the ESXi host) reports the vGPU Manager
+  version, the VM's vGPU profile, and the VM's P2P/passthrough settings.
+
+Quick test from the guest, once `nvidia_peermem` loads: `gdcheck.sh` keeps it loaded for its
+`ib_write_bw --use_cuda` run. If that fails with `Couldn't allocate MR` (and `gdsio` with
+`nvfs internal driver error`), the vGPU is refusing P2P. Fix it on the host, or pass the whole
+GPU through instead of using vGPU.
 
 ## L40S specifics
 

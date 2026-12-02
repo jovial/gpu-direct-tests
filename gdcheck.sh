@@ -166,6 +166,8 @@ OPEN_KMOD=0
 PEERMEM=0
 DMABUF=0
 IS_VM=0
+IS_VGPU=0
+PEERMEM_TRIAL=0  # 1 = this run loaded nvidia_peermem itself; unloaded again on exit
 GDR_FUNC=""      # PASS / FAIL / "" (not run)
 GDS_FUNC=""
 TESTDIRS=()      # dedicated test dirs for the GDS functional test (one per selected mount)
@@ -180,6 +182,7 @@ STAGE=""         # temporary directory make_bundle builds the .tgz in
 cleanup() {
     [[ -n $PERF_PID ]] && kill "$PERF_PID" 2>/dev/null
     [[ -n $STAGE ]] && rm -rf -- "$STAGE"   # bundle staging dir, if interrupted
+    [[ $PEERMEM_TRIAL -eq 1 ]] && modprobe -r nvidia_peermem 2>/dev/null   # leave the node as we found it
     if [[ -n $RW_STATS_ORIG && -w /sys/module/nvidia_fs/parameters/rw_stats_enabled ]]; then
         echo "$RW_STATS_ORIG" >/sys/module/nvidia_fs/parameters/rw_stats_enabled 2>/dev/null
     fi
@@ -565,6 +568,18 @@ check_gpu() {
         warn "NVIDIA proprietary kernel modules in use" "DMA-BUF based GPUDirect RDMA needs the open kernel modules (nvidia_peermem still works)"
     fi
 
+    # NVIDIA vGPU (a slice of the GPU, e.g. 'L40S-48Q'), as opposed to a passed-through GPU
+    local smiq vmode vprod
+    smiq=$(nvidia-smi -q -i "$GPU_ID" 2>/dev/null)
+    vmode=$(awk -F' *: *' '/^ *Virtualization Mode/ {print $2; exit}' <<<"$smiq")
+    vdetail "GPU$GPU_ID virtualization mode: ${vmode:-unknown}"
+    if [[ $vmode == VGPU ]]; then
+        IS_VGPU=1
+        vprod=$(awk -F' *: *' '/vGPU Software Licensed Product/ {f=1} f && /^ *Product Name/ {print $2; exit}' <<<"$smiq")
+        warn "GPU$GPU_ID is an NVIDIA vGPU (${GPU_NAME[$GPU_ID]}${vprod:+, $vprod}), not a passed-through GPU" \
+            "GPUDirect RDMA/GDS on a vGPU depend on the vGPU release, profile and hypervisor allowing P2P; DMA-BUF is usually unavailable. See docs/blockers.md#nvidia-vgpu"
+    fi
+
     if [[ ${#pm_off[@]} -gt 0 ]]; then
         warn "Persistence mode disabled on GPU(s): ${pm_off[*]}" "Enable nvidia-persistenced (or nvidia-smi -pm 1) so driver state isn't torn down between jobs"
     else
@@ -772,16 +787,26 @@ check_gdr() {
         warn "nvidia_peermem installed but not loaded" "modprobe nvidia_peermem; persist it in /etc/modules-load.d/gpudirect.conf (install-deps.sh does). 'Invalid argument' means the driver wasn't built against MLNX/DOCA-OFED"
         # Trial load to show whether it *can* load (and why not), then unload again so
         # the node is left as we found it.
+        # Trial load: shows whether it *can* load (and why not). If it does, keep it for this
+        # run so the GPUDirect RDMA and GDS tests use it, and unload it on exit (cleanup).
         if [[ $EUID -eq 0 ]]; then
-            local err
+            local err kmsg hint
             if run peermem-trial-load 30 modprobe nvidia_peermem; then
-                info "Trial load of nvidia_peermem worked (unloaded again)" "So it only needs loading at boot: /etc/modules-load.d/gpudirect.conf"
-                modprobe -r nvidia_peermem >>"$LOGDIR/peermem-trial-load.log" 2>&1
+                PEERMEM=1 PEERMEM_TRIAL=1
+                info "Loaded nvidia_peermem for this run's tests (unloaded again at exit)" "It loads fine, so it only needs loading at boot: /etc/modules-load.d/gpudirect.conf"
             else
                 err=$(grep -v '^\$' "$LOGDIR/peermem-trial-load.log" | head -1)
-                fail "nvidia_peermem fails to load: ${err:-see log}" "See $LOGDIR/peermem-trial-load.log and diag/dmesg.log. 'Invalid argument'/'Unknown symbol' = not built against the running MLNX/DOCA-OFED; rebuild the NVIDIA driver DKMS after OFED"
+                kmsg=$(dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2)
+                printf '%s\n' "--- dmesg:" "$kmsg" >>"$LOGDIR/peermem-trial-load.log"
+                if grep -q 'disagrees about version of symbol' <<<"$kmsg"; then
+                    hint="It was built against a different ib_core than the loaded OFED one (symbol version mismatch). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms install --force nvidia/$(modinfo -F version nvidia 2>/dev/null) -k $(uname -r); then modprobe nvidia_peermem"
+                elif grep -q 'Unknown symbol' <<<"$kmsg"; then
+                    hint="The loaded ib_core doesn't export the peer-memory API: the inbox RDMA stack is loaded rather than OFED's, or there is no OFED. install-deps.sh diagnoses which (often: update-initramfs -u, then reboot)"
+                else
+                    hint="Usually means it wasn't built against the running MLNX/DOCA-OFED: rebuild the NVIDIA driver DKMS after OFED (install-deps.sh does)"
+                fi
+                fail "nvidia_peermem fails to load: ${err:-see log}" "$hint. Log: $LOGDIR/peermem-trial-load.log"
             fi
-            dmesg 2>/dev/null | grep -iE 'peermem|peer_mem|nvidia' | tail -20 >>"$LOGDIR/peermem-trial-load.log"
         fi
     else
         info "nvidia_peermem not installed"
@@ -794,7 +819,11 @@ check_gdr() {
     [[ -n $libv ]] && grep -qa ibv_reg_dmabuf_mr "$libv" && dmabuf_lib=1
     if ver_ge "$kv" 5.12 && [[ $OPEN_KMOD -eq 1 && $dmabuf_lib -eq 1 ]]; then
         DMABUF=1
-        pass "DMA-BUF GPUDirect RDMA supported (kernel $kv, open modules, rdma-core)"
+        if [[ $IS_VGPU -eq 1 ]]; then
+            info "DMA-BUF prerequisites present (kernel $kv, open modules, rdma-core), but vGPUs usually don't support it" "The functional test below decides"
+        else
+            pass "DMA-BUF GPUDirect RDMA supported (kernel $kv, open modules, rdma-core)"
+        fi
     else
         local why=()
         ver_ge "$kv" 5.12 || why+=("kernel < 5.12")
@@ -867,7 +896,24 @@ gdr_perftest() {
             pass "ib_write_bw GPU$GPU_ID<->GPU$GPU_ID loopback via $RDMA_DEV ($mode): $bw Gb/s" "Loopback stays inside the HCA; use tools/gdr-perftest-2node.sh for a real link test"
         else
             [[ $GDR_FUNC == PASS ]] || GDR_FUNC=FAIL
-            fail "ib_write_bw with GPU memory ($mode) failed on $RDMA_DEV" "See $LOGDIR/perftest-$mode-{server,client}.log ('Couldn't allocate MR' = GPU memory can't be registered with the NIC)"
+            local plogs=("$LOGDIR/perftest-$mode-server.log" "$LOGDIR/perftest-$mode-client.log")
+            local pwhy="" hint="" vg=""
+            [[ $IS_VGPU -eq 1 ]] && vg=" (on a vGPU this needs P2P enabled/supported for the vGPU: docs/blockers.md#nvidia-vgpu)"
+            if grep -qs 'DMA-BUF is not supported on this GPU' "${plogs[@]}"; then
+                pwhy=": CUDA says DMA-BUF is not supported on this GPU"
+                hint="GPUDirect RDMA has to use nvidia_peermem here."
+            elif grep -qsE "Couldn't allocate MR|ibv_reg_mr failed|Failed to register" "${plogs[@]}"; then
+                pwhy=": GPU memory can't be registered with the NIC"
+                if [[ $mode == peermem && $PEERMEM -eq 1 ]]; then
+                    hint="nvidia_peermem is loaded, so the driver refused to pin GPU memory for P2P$vg. Check dmesg."
+                elif [[ $mode == peermem ]]; then
+                    hint="nvidia_peermem isn't loaded: fix that first."
+                else
+                    hint="The NIC couldn't import the GPU's DMA-BUF$vg. Check dmesg."
+                fi
+            fi
+            hint+="${hint:+ }See $LOGDIR/perftest-$mode-{server,client}.log"
+            fail "ib_write_bw with GPU memory ($mode) failed on $RDMA_DEV${pwhy:-}" "$hint"
             vdetail "$(tail -3 "$LOGDIR/perftest-$mode-client.log")"
         fi
     done
@@ -1166,7 +1212,8 @@ check_gds_functional() {
         echo 1 >"$ctl"
     fi
 
-    local dir i ok=1 sfx=""
+    local dir i ok=1 sfx="" kn0 pin
+    kn0=$(dmesg 2>/dev/null | wc -l)
     for i in "${!TESTDIRS[@]}"; do
         dir=${TESTDIRS[$i]}
         [[ ${#TESTDIRS[@]} -gt 1 ]] && sfx="-$((i + 1))"
@@ -1178,6 +1225,15 @@ check_gds_functional() {
     local compat
     compat=$(grep -hiE 'compat' "$LOGDIR"/cufile*.log 2>/dev/null | grep -viE 'properties\.|_compat_mode *:' | head -1 | cut -c1-160)
     [[ -n $compat ]] && warn "cufile log mentions compat mode" "$compat"
+    # Kernel messages logged during the GDS I/O (nvidia-fs pinning errors explain cuFile's
+    # 'cuFileBufRegister ... nvfs internal driver error')
+    dmesg 2>/dev/null | tail -n +"$((kn0 + 1))" >"$LOGDIR/gds-dmesg.log"
+    pin=$(grep -m1 -oE 'nvfs_pin_gpu_pages:[0-9]+ Error ret -?[0-9]+ invoking [a-z0-9_]+' "$LOGDIR/gds-dmesg.log")
+    if [[ -n $pin ]]; then
+        local vg="Check BAR1 size and that nvidia-fs was built for this driver (nvidia-fs-dkms)"
+        [[ $IS_VGPU -eq 1 ]] && vg="This GPU is a vGPU: it needs P2P enabled/supported for the vGPU on the host (docs/blockers.md#nvidia-vgpu)"
+        fail "nvidia-fs can't pin GPU memory: the NVIDIA driver refused (${pin#*Error })" "So cuFile can't register GPU buffers and every GDS I/O fails. $vg. Log: $LOGDIR/gds-dmesg.log"
+    fi
     [[ $ok -eq 1 ]] && GDS_FUNC=PASS || GDS_FUNC=FAIL
     unset CUFILE_ENV_PATH_JSON
 }
