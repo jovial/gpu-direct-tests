@@ -5,14 +5,14 @@ actually work on a GPU node, with a tick or cross per check.
 
 | File | What it does |
 |---|---|
-| [`install-deps.sh`](install-deps.sh) | Ubuntu 24.04: checks what's installed, shows a plan (DOCA-OFED, driver, CUDA + GDS, NCCL, perftest with CUDA, nccl-tests, host config) and installs only what's missing after confirmation. Also reports IOMMU/ACS state |
+| [`install-deps.sh`](install-deps.sh) | Ubuntu 24.04: checks what's installed, shows a plan (DOCA-OFED, driver, CUDA + GDS, NCCL, perftest with CUDA, nccl-tests, host config, `cufile.json`) and installs only what's missing after confirmation. Also reports IOMMU/ACS state |
 | [`gdcheck.sh`](gdcheck.sh) | Main checker: about 40 config and functional checks, PASS/FAIL/WARN, overall verdict, non-zero exit on failure |
 | [`tools/gdr-vm-test.sh`](tools/gdr-vm-test.sh) | GPUDirect RDMA between two **VMs** (or nodes) over ssh: preflight on both, byte-checked RDMA WRITE/READ between GPU/host memory, perftest bandwidth, dmesg, verdict |
 | [`tools/gdr-verify.c`](tools/gdr-verify.c) | Small verbs + CUDA program used by the VM test: moves patterns between GPU/host buffers on two nodes and checks every word |
 | [`tools/gdr-perftest-2node.sh`](tools/gdr-perftest-2node.sh) | GPU↔GPU RDMA bandwidth between two nodes vs a host-memory baseline |
 | [`tools/peermem-check.sh`](tools/peermem-check.sh) | Why `nvidia_peermem` won't load: compares the symbol version it expects with what the installed OFED `ib_core` exports, the OFED `Module.symvers` NVIDIA's build uses, and the `ib_core` in the initramfs. Says whether a DKMS rebuild will help; `--fix` repairs a stale `Module.symvers` and rebuilds |
 | [`tools/gds-bench.sh`](tools/gds-bench.sh) | gdsio sweep on Weka: GDS vs CPU bounce buffer, CSV output |
-| [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy |
+| [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy / set `rdma_dev_addr_list` and `fs.weka.rdma_write_support` keeping comments |
 | [`examples/cufile.json.weka-snippet`](examples/cufile.json.weka-snippet) | cuFile settings needed for Weka |
 | [`docs/weka-gds-setup.md`](docs/weka-gds-setup.md) | Creating Weka filesystems and mounting clients in DPDK mode, configuring GDS |
 | [`docs/vm-gdr.md`](docs/vm-gdr.md) | GPUDirect RDMA in VMs: running the VM test, hypervisor requirements, OpenStack notes |

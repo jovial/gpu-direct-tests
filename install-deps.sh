@@ -42,6 +42,8 @@ NCCL_TESTS_REF=v2.22.0
 SRC_DIR=/usr/local/src/gpudirect
 DO_OFED=1 DO_DRIVER=1 DO_CUDA=1 DO_NCCL=1 DO_PERFTEST=1 DO_NCCL_TESTS=1 DO_HOSTCFG=1
 DO_IOMMU_PT=0
+DO_CUFILE=1
+CUFILE_ADDRS=""
 HOLD=1
 FORCE_DKMS=0
 ASSUME_YES=0
@@ -86,6 +88,12 @@ Steps (all considered by default except --iommu-pt):
   --skip-perftest       Don't build perftest
   --skip-nccl-tests     Don't build nccl-tests
   --skip-host-config    Don't write modules-load.d / memlock / persistenced config
+  --skip-cufile         Don't edit cufile.json (\$CUFILE_ENV_PATH_JSON, default /etc/cufile.json).
+                        By default its properties.rdma_dev_addr_list is set to this node's RDMA
+                        NIC IPs if it is empty or lists IPs that aren't on an ACTIVE RDMA port,
+                        and fs.weka.rdma_write_support is set to true. Comments are kept.
+  --cufile-addrs A,B    IPs for rdma_dev_addr_list instead of the detected ones (all IPv4
+                        addresses on netdevs of ACTIVE RDMA ports)
   --iommu-pt            Add iommu=pt to the kernel cmdline (/etc/default/grub.d drop-in) + update-grub
   --no-hold             Don't apt-mark hold the driver/OFED/nvidia-fs packages
   --rebuild-dkms        Force a DKMS rebuild of nvidia + nvidia-fs for the running kernel
@@ -116,6 +124,8 @@ while [[ $# -gt 0 ]]; do
         --skip-perftest)    DO_PERFTEST=0; shift ;;
         --skip-nccl-tests)  DO_NCCL_TESTS=0; shift ;;
         --skip-host-config) DO_HOSTCFG=0; shift ;;
+        --skip-cufile)      DO_CUFILE=0; shift ;;
+        --cufile-addrs)     CUFILE_ADDRS=$2; shift 2 ;;
         --iommu-pt)         DO_IOMMU_PT=1; shift ;;
         --no-hold)          HOLD=0; shift ;;
         --rebuild-dkms)     FORCE_DKMS=1; shift ;;
@@ -1240,6 +1250,143 @@ if [[ $DO_NCCL_TESTS -eq 1 ]]; then
 fi
 
 # ---- 8. host config
+# cuFile (WekaFS GDS uses its userspace RDMA): rdma_dev_addr_list must list this node's RDMA NIC IPs
+CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
+CUFILE_PY=$SELF_DIR/tools/cufile-tool.py
+# "<ip> <netdev> <rdma dev/port> <prefix len>" for each IPv4 address on the netdev of an ACTIVE RDMA
+# port, or on a device stacked on it (VLAN, IPoIB child, bond: RoCE GIDs include those addresses)
+rdma_ipv4s() {
+    local dev ifc n u ip
+    command -v rdma >/dev/null 2>&1 || return 0
+    while read -r dev ifc; do
+        n=("$ifc")
+        for u in /sys/class/net/"$ifc"/upper_*; do [[ -e $u ]] && n+=("${u##*/upper_}"); done
+        for ifc in "${n[@]}"; do
+            while read -r ip; do [[ -n $ip ]] && echo "${ip%/*} $ifc $dev ${ip#*/}"; done \
+                < <(ip -o -4 addr show dev "$ifc" scope global 2>/dev/null | awk '{print $4}')
+        done
+    done < <(rdma link show 2>/dev/null | awk '{s = ""; n = ""; for (i = 1; i < NF; i++) {if ($i == "state") s = $(i+1); if ($i == "netdev") n = $(i+1)} if (s == "ACTIVE" && n != "") print $2, n}')
+}
+# The Weka client's dataplane NICs, from "weka local resources" (local, no login needed), as
+# "<netdev> <ip> <prefix len>" lines. In DPDK mode these IPs live in Weka, not on the OS netdev.
+weka_nets() {
+    local c
+    command -v weka >/dev/null 2>&1 || return 0
+    for c in $(timeout 30 weka local ps 2>/dev/null | awk 'NR > 1 && $2 == "Running" {print $1}'); do
+        # Row tokens ending at or after the IPS header column are the IPs (the gateway column,
+        # also IPv4, ends before it), then the netmask
+        timeout 30 weka local resources -C "$c" 2>/dev/null | awk '
+            /^NET DEVICE/ { col = index($0, " IPS ") + 1; next }
+            col && NF == 0 { col = 0 }
+            col { line = $0; pos = 0; ips = ""; mask = 32
+                  while (match(line, /[^ ]+/)) {
+                      t = substr(line, RSTART, RLENGTH); e = pos + RSTART + RLENGTH - 1
+                      if (e >= col) {
+                          if (ips == "" && t ~ /^[0-9]+(\.[0-9]+){3}(,[0-9]+(\.[0-9]+){3})*$/) ips = t
+                          else if (ips != "" && t ~ /^[0-9]+$/) { mask = t; break }
+                      }
+                      pos += RSTART + RLENGTH - 1; line = substr(line, RSTART + RLENGTH)
+                  }
+                  n = split(ips, a, ","); for (i = 1; i <= n; i++) print $1, a[i], mask }' || true
+    done | sort -u
+    return 0
+}
+# Weka backend IPv4 addresses from the wekafs mount sources (what df shows, e.g. "10.0.1.5,10.0.1.6/fs"),
+# resolving host names
+weka_backends() {
+    local src h
+    while read -r src; do
+        [[ $src == */* ]] || continue   # a bare filesystem name (local client mount) names no backend
+        src=${src%%/*}
+        for h in ${src//[,+]/ }; do
+            if [[ $h =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then echo "$h"
+            else getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}' || true; fi
+        done
+    done < <(awk '$3 == "wekafs" {print $1}' /proc/mounts 2>/dev/null) | sort -u
+    return 0
+}
+# same_net IP1 IP2 PREFIXLEN
+same_net() {
+    awk -v a="$1" -v b="$2" -v p="$3" 'function n(x,  o) { split(x, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
+        BEGIN { m = 2 ^ (32 - p); exit !(int(n(a) / m) == int(n(b) / m)) }'
+}
+# Detected IPs for rdma_dev_addr_list: OS IPs on ACTIVE RDMA ports, preferring those on a Weka
+# dataplane NIC, on the same network as a Weka dataplane IP, or on a Weka backend's network. Sets CUFILE_DETECTED (comma list)
+# and CUFILE_DETECT_NOTE.
+cufile_detect() {
+    local ip ifc dev pfx wif wip wpfx pick=()
+    CUFILE_DETECTED="" CUFILE_DETECT_NOTE=""
+    if [[ -n $WEKA_NETS$WEKA_BACKENDS ]]; then
+        while read -r ip ifc dev pfx; do
+            [[ -n $ip ]] || continue
+            while read -r wif wip wpfx; do
+                [[ -n $wif ]] || continue
+                if [[ $wif == "$ifc" ]] || same_net "$ip" "$wip" "$wpfx"; then pick+=("$ip"); continue 2; fi
+            done <<<"$WEKA_NETS"
+            while read -r wip; do
+                [[ -n $wip ]] && same_net "$ip" "$wip" "$pfx" && { pick+=("$ip"); continue 2; }
+            done <<<"$WEKA_BACKENDS"
+        done <<<"$RDMA_IPS"
+        [[ ${#pick[@]} -gt 0 ]] && CUFILE_DETECT_NOTE="on Weka's networks"
+    fi
+    if [[ ${#pick[@]} -eq 0 ]]; then
+        mapfile -t pick < <(awk 'NF {print $1}' <<<"$RDMA_IPS")
+        [[ ${#pick[@]} -gt 0 && -n $WEKA_NETS$WEKA_BACKENDS ]] && CUFILE_DETECT_NOTE="none on Weka's networks, so all RDMA NIC IPs"
+    fi
+    CUFILE_DETECTED=$(printf '%s\n' "${pick[@]}" | awk 'NF && !s[$0]++' | paste -sd,)
+}
+# Why nothing was detected, naming the Weka NICs that have no OS address
+cufile_none_why() {
+    local wif wip wpfx out=()
+    while read -r wif wip wpfx; do
+        [[ -n $wif ]] || continue
+        awk -v i="$wif" '$2 == i {x = 1} END {exit !x}' <<<"$RDMA_IPS" || out+=("$wif (Weka: $wip/$wpfx)")
+    done <<<"$WEKA_NETS"
+    if [[ ${#out[@]} -gt 0 ]]; then
+        echo "no IPv4 address in the OS on Weka's dataplane NICs ${out[*]}: in DPDK mode those IPs exist only inside Weka, and cuFile finds its RDMA NICs by OS address. Give each NIC an OS address on Weka's data network (netplan), then re-run, or pass --cufile-addrs A,B"
+    else
+        echo "no IPv4 address on an ACTIVE RDMA port found${WEKA_BACKENDS:+ (Weka backends: $(paste -sd' ' <<<"$WEKA_BACKENDS"))}. Configure the NIC IPs, or pass --cufile-addrs A,B"
+    fi
+}
+# "ip (netdev rdma-dev/port), ..." for comma-separated IPs
+cufile_describe() {
+    local ip l out=()
+    for ip in ${1//,/ }; do
+        l=$(awk -v ip="$ip" '$1 == ip {print $2, $3; exit}' <<<"$RDMA_IPS")
+        out+=("$ip${l:+ ($l)}")
+    done
+    local IFS=,; echo "${out[*]}" | sed 's/,/, /g'
+}
+# What cufile.json needs: sets CUFILE_SET (args for cufile-tool.py set) and CUFILE_WHY
+cufile_wanted() {
+    local cfg cur ip bad=() want
+    CUFILE_SET=() CUFILE_WHY=() CUFILE_DETECT_NOTE=""
+    cfg=$(python3 "$CUFILE_PY" show "$CUFILE_JSON" 2>&1) || { CUFILE_WHY=("can't parse $CUFILE_JSON: ${cfg#ERROR=}"); return 1; }
+    cur=$(sed -n 's/^rdma_dev_addr_list=//p' <<<"$cfg")
+    for ip in ${cur//,/ }; do
+        awk -v ip="$ip" '$1 == ip {x = 1} END {exit !x}' <<<"$RDMA_IPS" || bad+=("$ip")
+    done
+    if [[ -n $CUFILE_ADDRS ]]; then
+        want=$CUFILE_ADDRS
+    elif [[ -n $cur && ${#bad[@]} -gt 0 && $(wc -w <<<"${cur//,/ }") -gt ${#bad[@]} ]]; then
+        # keep a hand-picked list (e.g. per-GPU NICs): only drop the entries that aren't usable
+        want=$(for ip in ${cur//,/ }; do [[ " ${bad[*]} " == *" $ip "* ]] || echo "$ip"; done | paste -sd,)
+    elif [[ -z $cur || ${#bad[@]} -gt 0 ]]; then
+        cufile_detect
+        want=$CUFILE_DETECTED
+    else
+        want=$cur
+    fi
+    if [[ $want != "$cur" && -n $want ]]; then
+        CUFILE_SET+=("addrs=$want")
+        CUFILE_WHY+=("rdma_dev_addr_list=[$(cufile_describe "$want")]${CUFILE_DETECT_NOTE:+ ($CUFILE_DETECT_NOTE)} (was [${cur//,/, }]${bad:+; not on an ACTIVE RDMA port: ${bad[*]}})")
+    fi
+    if [[ $(sed -n 's/^weka_rdma_write_support=//p' <<<"$cfg") != true ]]; then
+        CUFILE_SET+=(weka_write=true)
+        CUFILE_WHY+=("fs.weka.rdma_write_support=true (GPU-direct writes to WekaFS)")
+    fi
+    CUFILE_CUR=$cur CUFILE_WANT=$want
+}
 MODS=()
 [[ $DO_OFED -eq 1 || $OFED_PRESENT -eq 1 ]] && MODS+=(nvidia_peermem)
 MODS+=(nvidia-fs)
@@ -1260,6 +1407,28 @@ if [[ $DO_HOSTCFG -eq 1 ]]; then
         have "nvidia-persistenced enabled"
     elif [[ $DRIVER_PLANNED -eq 1 || -n $DRV_DKMS ]] || systemctl list-unit-files nvidia-persistenced.service 2>/dev/null | grep -q nvidia-persistenced; then
         plan "Enable nvidia-persistenced at boot" do_persistenced
+    fi
+fi
+if [[ $DO_CUFILE -eq 1 ]]; then
+    RDMA_IPS=$(rdma_ipv4s) WEKA_NETS=$(weka_nets) WEKA_BACKENDS=$(weka_backends)
+    if [[ ! -f $CUFILE_JSON ]]; then
+        # installed by libcufile (nvidia-gds): configure it after that install
+        if [[ " ${CUDA_PKGS[*]} " == *" nvidia-gds-"* ]]; then
+            plan "Set rdma_dev_addr_list and fs.weka.rdma_write_support in $CUFILE_JSON (after GDS install)" do_cufile
+        else
+            warn "$CUFILE_JSON not found (installed by nvidia-gds; set CUFILE_ENV_PATH_JSON if it lives elsewhere)"
+        fi
+    elif ! cufile_wanted; then
+        warn "${CUFILE_WHY[*]}"
+    else
+        if [[ -z $CUFILE_WANT ]]; then
+            warn "cufile.json rdma_dev_addr_list${CUFILE_CUR:+ (has ${CUFILE_CUR//,/ }, not on an ACTIVE RDMA port)}: $(cufile_none_why)"
+        fi
+        if [[ ${#CUFILE_SET[@]} -gt 0 ]]; then
+            plan "Edit $CUFILE_JSON: $(printf '%s; ' "${CUFILE_WHY[@]}" | sed 's/; $//')" do_cufile
+        else
+            have "$CUFILE_JSON: rdma_dev_addr_list=[${CUFILE_CUR//,/, }], fs.weka.rdma_write_support=true"
+        fi
     fi
 fi
 if [[ $DO_IOMMU_PT -eq 1 ]]; then
@@ -1639,6 +1808,18 @@ do_nccl_tests() {
 }
 
 do_modules_load() { printf '%s\n' "$MODS_CONTENT" | write_file /etc/modules-load.d/gpudirect.conf; }
+do_cufile() {
+    local new
+    if [[ ! -f $CUFILE_JSON ]]; then warn "$CUFILE_JSON not found after the GDS install: not configured"; return 0; fi
+    RDMA_IPS=$(rdma_ipv4s) WEKA_NETS=$(weka_nets) WEKA_BACKENDS=$(weka_backends)
+    cufile_wanted || { warn "${CUFILE_WHY[*]}"; return 0; }
+    [[ ${#CUFILE_SET[@]} -gt 0 ]] || return 0
+    new=$(python3 "$CUFILE_PY" set "$CUFILE_JSON" "${CUFILE_SET[@]}") || { warn "Could not edit $CUFILE_JSON"; return 0; }
+    printf '%s\n' "$new" | write_file "$CUFILE_JSON"
+    info "$CUFILE_JSON: $(printf '%s; ' "${CUFILE_WHY[@]}" | sed 's/; $//')"
+    [[ -z $CUFILE_WANT ]] && warn "cufile.json rdma_dev_addr_list not set: $(cufile_none_why)"
+    return 0
+}
 do_memlock()      { printf '%s\n' "$MEMLOCK_CONTENT" | write_file /etc/security/limits.d/90-memlock.conf; }
 do_persistenced() {
     if systemctl enable nvidia-persistenced >/dev/null 2>&1; then
@@ -1708,7 +1889,7 @@ step "Summary"
 for w in "${WARNINGS[@]}"; do echo "    ${Y}!${N} $w"; done
 [[ ${#WARNINGS[@]} -eq 0 ]] && ok "No warnings"
 for w in "${PLATFORM_NOTES[@]}"; do echo "    ${Y}!${N} Platform: $w"; done
-info "Still to do by hand: Weka client mount in DPDK mode, /etc/cufile.json (examples/cufile.json.weka-snippet)."
+info "Still to do by hand: Weka client mount in DPDK mode; check $CUFILE_JSON against examples/cufile.json.weka-snippet."
 info "See docs/weka-gds-setup.md."
 if [[ -n $REBOOT_WHY && $NEED_REBOOT -eq 0 ]]; then
     echo "    ${B}Reboot now${N}: $REBOOT_WHY. Then run:"

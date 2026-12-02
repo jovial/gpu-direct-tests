@@ -1288,6 +1288,14 @@ check_gds_functional() {
     unset CUFILE_ENV_PATH_JSON
 }
 
+# Drop the page cache (root only) so a read after a write measures storage, not memory
+DROPPED_CACHES=0
+drop_caches() {   # drop_caches DIR: syncs only DIR's filesystem, bounded, so a hung mount elsewhere can't block
+    DROPPED_CACHES=0
+    [[ $EUID -eq 0 ]] || return 0
+    timeout 60 sync -f "$1" 2>/dev/null && { echo 3 >/proc/sys/vm/drop_caches; } 2>/dev/null && DROPPED_CACHES=1
+    return 0
+}
 # gds_functional_one DIR LOG_SUFFIX -> 0 if all GDS I/O passed in DIR
 gds_functional_one() {
     local dir=$1 sfx=$2 where="" r0 w0 r1 w1 rc tp ok=1 gw="" gr="" op g c rt
@@ -1317,6 +1325,7 @@ gds_functional_one() {
         ok=0
         fail "GDS write throughput test failed (rc=$rc)$where" "See $LOGDIR/gdsio-write$sfx.log"
     fi
+    drop_caches "$dir"
     run "gdsio-read$sfx" 600 "$GDSIO" -D "$dir" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
     rc=$?
     tp=$(gdsio_tp "$LOGDIR/gdsio-read$sfx.log")
@@ -1335,10 +1344,27 @@ gds_functional_one() {
     local cw="" cr="" mw="" mr="" x
     run "gdsio-write-cpu$sfx" 600 "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 1
     cw=$(gdsio_tp "$LOGDIR/gdsio-write-cpu$sfx.log")
+    # The read must come from Weka, not the page cache the write just filled: drop the cache first
+    drop_caches "$dir"
+    local otrace="$LOGDIR/gdsio-read-cpu$sfx.openat" cache=""
     run "gdsio-read-cpu$sfx" 600 "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
     cr=$(gdsio_tp "$LOGDIR/gdsio-read-cpu$sfx.log")
+    # Which open() flags gdsio uses (O_DIRECT bypasses the cache): a separate short traced run, so
+    # ptrace doesn't slow the measured one
+    if command -v strace >/dev/null 2>&1; then
+        run "gdsio-read-cpu-probe$sfx" 60 strace --seccomp-bpf -f -qq -e trace=openat -o "$otrace" \
+            "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w 1 -s 64M -i "$GDSIO_IO" -I 0
+        if [[ -s $otrace ]]; then
+            case $(awk -v d="$dir/" 'index($0, d) {n++; if (/O_DIRECT/) o++} END {print (o ? "d" : n ? "b" : "")}' "$otrace") in
+                d) cache="O_DIRECT" ;;
+                b) cache="buffered I/O" ;;
+            esac
+        fi
+    fi
+    [[ $DROPPED_CACHES -eq 1 ]] && cache="${cache:+$cache, }page cache dropped first"
     if [[ -n $cw || -n $cr ]]; then
-        info "CPU bounce-buffer baseline (gdsio -x 2): write ${cw:-failed}, read ${cr:-failed}$where"
+        info "CPU bounce-buffer baseline (gdsio -x 2): write ${cw:-failed}, read ${cr:-failed}$where${cache:+ (read: $cache)}"
+        [[ -z $cache ]] && detail "Couldn't drop the page cache (needs root) or check gdsio's open flags (needs strace): the CPU read may have been served from the page cache"
     else
         warn "CPU bounce-buffer baseline failed too$where" "Plain I/O to this Weka directory from the GPU's host buffers doesn't work either. See $LOGDIR/gdsio-*-cpu$sfx.log"
     fi

@@ -161,6 +161,14 @@ umount /mnt/weka/gds-test; weka local restart; mount /mnt/weka/gds-test
 Edit `/etc/cufile.json` on every client. **Merge** the keys from
 [`examples/cufile.json.weka-snippet`](../examples/cufile.json.weka-snippet); don't replace the file.
 
+`install-deps.sh` does the first and last of these for you (keeping the file's comments): it sets
+`rdma_dev_addr_list` to the OS IPv4 addresses of ACTIVE RDMA ports, preferring those on the NICs
+or networks the Weka client uses (`weka local resources`) or on the backends' network (the wekafs
+mount source, as `df` shows it), and sets `fs.weka.rdma_write_support` to `true`. Override the
+addresses with `--cufile-addrs A,B`, or skip the step with `--skip-cufile`. In DPDK mode the
+Weka client's IPs exist only inside Weka; if the NICs have no OS address it says so instead of
+guessing.
+
 ```jsonc
 "properties": {
     "rdma_dev_addr_list": [ "10.10.1.21", "10.10.2.21" ],  // this node's Weka NIC IPs
