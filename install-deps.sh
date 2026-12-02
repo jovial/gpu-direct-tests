@@ -292,26 +292,67 @@ ko_plain() {
 # The symbol versions (CRCs) a module expects from the modules it uses: "0x<crc>\t<symbol>"
 ko_modversions() {
     local out
-    out=$(modprobe --dump-modversions "$1" 2>/dev/null || true)
+    # Read the ELF table ourselves first: kmod 31 (Ubuntu 24.04) can't read the variable-length
+    # __versions entries of Ubuntu's 6.8 kernels ("could not get modversions: Invalid argument")
+    out=$(ko_plain "$1" _elf_import_crcs 2>/dev/null || true)
+    [[ -n $out ]] || out=$(modprobe --dump-modversions "$1" 2>/dev/null || true)
     [[ -n $out ]] || out=$(ko_plain "$1" modprobe --dump-modversions 2>/dev/null || true)
     [[ -n $out ]] && printf '%s\n' "$out"
 }
-# The CRC a module exports for SYMBOL (what the kernel compares an importer's against at load
-# time), as 0x%08x: the __crc_SYMBOL ELF symbol points into the __kcrctab* section holding it.
-# Older kernels (< 5.19) instead made __crc_SYMBOL an absolute symbol whose value is the CRC.
-ko_export_crc() { ko_plain "$1" _elf_export_crc "$2" 2>/dev/null || true; }
+# Section "NAME" of ELF file $2: prints "offset size" (decimal), or nothing
+_elf_section() {
+    readelf -SW "$2" 2>/dev/null | awk -v n="$1" '{sub(/^ *\[ *[0-9]+\] */, "")} $1 == n {print $4, $5; exit}' \
+        | { read -r o z && [[ -n $o ]] && echo "$(( 0x$o )) $(( 0x$z ))"; }
+}
+# Symbol versions (CRCs) module file $1 expects, read from its __versions section, as
+# "0x<crc> <symbol>" lines. Handles the classic fixed 64-byte entries (u64 crc, name) and the
+# variable-length ones some kernels use (u32 entry length, u32 crc, name, padded to 4 bytes),
+# which kmod 31 (Ubuntu 24.04) can't read.
+_elf_import_crcs() {
+    local o z
+    read -r o z < <(_elf_section __versions "$1") || return 1
+    [[ -n $z && $z -gt 8 ]] || return 1
+    od -An -v -tu1 -j "$o" -N "$z" "$1" | awk -v size="$z" '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function le32(p) { return b[p] + 256 * (b[p+1] + 256 * (b[p+2] + 256 * b[p+3])) }
+        function hex(p) { return sprintf("0x%02x%02x%02x%02x", b[p+3], b[p+2], b[p+1], b[p]) }
+        END {
+            classic = (size % 64 == 0 && b[4] + b[5] + b[6] + b[7] == 0)
+            p = 0
+            while (p + 8 < size) {
+                if (classic) { c = hex(p); step = 64 }
+                else { step = le32(p); c = hex(p + 4); if (step < 12 || step % 4 || p + step > size) exit 1 }
+                name = ""
+                for (q = p + 8; q < p + step && q < size && b[q] != 0; q++) name = name sprintf("%c", b[q])
+                print c, name
+                p += step
+            }
+        }'
+}
+# CRC module file $2 exports for symbol $1, as 0x%08x. Via the __crc_<sym> symbol (into __kcrctab*,
+# or absolute before kernel 5.19); else via the export table: __kcrctab* is parallel to __ksymtab*,
+# and __ksymtab*'s relocations name the exported (global) symbol of each entry.
 _elf_export_crc() {
-    local sym=$1 f=$2 val ndx off
-    command -v readelf >/dev/null && command -v od >/dev/null || return 1
-    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}') || return 1
-    [[ -n $val && -n $ndx ]] || return 1
-    if [[ $ndx == ABS ]]; then
-        printf '0x%08x\n' $(( 0x$val & 0xffffffff ))
+    local sym=$1 f=$2 val ndx off sec roff ko kz sz esz
+    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}')
+    if [[ -n ${val:-} && -n ${ndx:-} ]]; then
+        if [[ $ndx == ABS ]]; then printf '0x%08x\n' $(( 0x$val & 0xffffffff )); return 0; fi
+        off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
+        [[ -n $off ]] || return 1
+        printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
         return 0
     fi
-    off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
-    [[ -n $off ]] || return 1
-    printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
+    read -r sec roff < <(readelf -rW "$f" 2>/dev/null | awk -v s="$sym" '
+        /^Relocation section/ { sec = $3; gsub(/\047/, "", sec) }
+        sec ~ /^\.rela__ksymtab(_gpl)?$/ && $5 == s && $6 == "+" && $7 == "0" { print sec, $1; exit }')
+    [[ -n ${sec:-} ]] || return 1
+    sec=${sec#.rela}
+    read -r _ sz < <(_elf_section "$sec" "$f")
+    read -r ko kz < <(_elf_section "${sec/ksymtab/kcrctab}" "$f")
+    [[ -n ${sz:-} && -n ${kz:-} && $kz -gt 0 ]] || return 1
+    esz=$(( sz / (kz / 4) ))
+    [[ $esz -gt 0 && $(( 0x$roff % esz )) -eq 0 ]] || return 1
+    printf '0x%s\n' "$(od -An -tx4 -j $(( ko + 0x$roff / esz * 4 )) -N4 "$f" | tr -d ' \n')"
 }
 
 # Kernel messages since a point (timestamps, so a full ring buffer doesn't matter)

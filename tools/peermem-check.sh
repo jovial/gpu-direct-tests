@@ -58,31 +58,77 @@ ko_plain() {
         *) "$@" "$ko" ;;
     esac
 }
-# CRC a module expects for $SYM from the modules it uses
-_expects() { modprobe --dump-modversions "$1" 2>/dev/null | awk -v s="$SYM" '$2 == s {print tolower($1); exit}'; }
-# kmod reads compressed modules itself when built with that compression's support
-expects() { local c; c=$(_expects "$1"); [[ -n $c ]] && { echo "$c"; return 0; }; ko_plain "$1" _expects; }
-# Whether module $1 can be read here (kmod reads it directly, or it decompresses); records
-# a missing decompressor in MISSING_TOOLS (call it outside $(...))
+# Section "NAME" of ELF file $2: prints "offset size" (decimal), or nothing
+_elf_section() {
+    readelf -SW "$2" 2>/dev/null | awk -v n="$1" '{sub(/^ *\[ *[0-9]+\] */, "")} $1 == n {print $4, $5; exit}' \
+        | { read -r o z && [[ -n $o ]] && echo "$(( 0x$o )) $(( 0x$z ))"; }
+}
+# Symbol versions (CRCs) module file $1 expects, read from its __versions section, as
+# "0x<crc> <symbol>" lines. Handles the classic fixed 64-byte entries (u64 crc, name) and the
+# variable-length ones some kernels use (u32 entry length, u32 crc, name, padded to 4 bytes),
+# which kmod 31 (Ubuntu 24.04) can't read.
+_elf_import_crcs() {
+    local o z
+    read -r o z < <(_elf_section __versions "$1") || return 1
+    [[ -n $z && $z -gt 8 ]] || return 1
+    od -An -v -tu1 -j "$o" -N "$z" "$1" | awk -v size="$z" '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function le32(p) { return b[p] + 256 * (b[p+1] + 256 * (b[p+2] + 256 * b[p+3])) }
+        function hex(p) { return sprintf("0x%02x%02x%02x%02x", b[p+3], b[p+2], b[p+1], b[p]) }
+        END {
+            classic = (size % 64 == 0 && b[4] + b[5] + b[6] + b[7] == 0)
+            p = 0
+            while (p + 8 < size) {
+                if (classic) { c = hex(p); step = 64 }
+                else { step = le32(p); c = hex(p + 4); if (step < 12 || step % 4 || p + step > size) exit 1 }
+                name = ""
+                for (q = p + 8; q < p + step && q < size && b[q] != 0; q++) name = name sprintf("%c", b[q])
+                print c, name
+                p += step
+            }
+        }'
+}
+# CRC module file $2 exports for symbol $1, as 0x%08x. Via the __crc_<sym> symbol (into __kcrctab*,
+# or absolute before kernel 5.19); else via the export table: __kcrctab* is parallel to __ksymtab*,
+# and __ksymtab*'s relocations name the exported (global) symbol of each entry.
+_elf_export_crc() {
+    local sym=$1 f=$2 val ndx off sec roff ko kz sz esz
+    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}')
+    if [[ -n ${val:-} && -n ${ndx:-} ]]; then
+        if [[ $ndx == ABS ]]; then printf '0x%08x\n' $(( 0x$val & 0xffffffff )); return 0; fi
+        off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
+        [[ -n $off ]] || return 1
+        printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
+        return 0
+    fi
+    read -r sec roff < <(readelf -rW "$f" 2>/dev/null | awk -v s="$sym" '
+        /^Relocation section/ { sec = $3; gsub(/\047/, "", sec) }
+        sec ~ /^\.rela__ksymtab(_gpl)?$/ && $5 == s && $6 == "+" && $7 == "0" { print sec, $1; exit }')
+    [[ -n ${sec:-} ]] || return 1
+    sec=${sec#.rela}
+    read -r _ sz < <(_elf_section "$sec" "$f")
+    read -r ko kz < <(_elf_section "${sec/ksymtab/kcrctab}" "$f")
+    [[ -n ${sz:-} && -n ${kz:-} && $kz -gt 0 ]] || return 1
+    esz=$(( sz / (kz / 4) ))
+    [[ $esz -gt 0 && $(( 0x$roff % esz )) -eq 0 ]] || return 1
+    printf '0x%s\n' "$(od -An -tx4 -j $(( ko + 0x$roff / esz * 4 )) -N4 "$f" | tr -d ' \n')"
+}
+# CRC module $1 expects for $SYM (its __versions table; kmod as a fallback)
+expects() {
+    local c
+    c=$(ko_plain "$1" _elf_import_crcs | awk -v s="$SYM" '$2 == s {print $1; exit}')
+    [[ -n $c ]] || c=$(modprobe --dump-modversions "$1" 2>/dev/null | awk -v s="$SYM" '$2 == s {print tolower($1); exit}')
+    [[ -n $c ]] && echo "$c"
+}
+# Whether module $1's symbol versions can be read here; records a missing decompressor in
+# MISSING_TOOLS (so call it outside $(...))
 readable() {
     local t
-    modprobe --dump-modversions "$1" 2>/dev/null | grep -q . && return 0
     t=$(decomp_tool "$1")
     if [[ -n $t ]] && ! command -v "$t" >/dev/null; then MISSING_TOOLS[$t]=1; return 1; fi
-    ko_plain "$1" true
+    ko_plain "$1" _elf_import_crcs >/dev/null 2>&1 || modprobe --dump-modversions "$1" 2>/dev/null | grep -q .
 }
-# CRC a module exports for $SYM: __crc_SYM points into __kcrctab (kernel >= 5.19) or is an
-# absolute symbol whose value is the CRC (older kernels)
-_exports() {
-    local f=$1 val ndx off
-    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$SYM" '$8 == s {print $2, $7; exit}') || return 1
-    [[ -n $val && -n $ndx ]] || return 1
-    [[ $ndx == ABS ]] && { printf '0x%08x\n' $(( 0x$val & 0xffffffff )); return 0; }
-    off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
-    [[ -n $off ]] || return 1
-    printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
-}
-exports() { ko_plain "$1" _exports; }
+exports() { ko_plain "$1" _elf_export_crc "$SYM"; }
 symvers_crc() { awk -v s="$SYM" '$2 == s {print tolower($1); exit}' "$1" 2>/dev/null; }
 mtime() { stat -c %y "$1" 2>/dev/null | cut -d. -f1; }
 
