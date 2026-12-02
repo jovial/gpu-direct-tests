@@ -1473,7 +1473,7 @@ peermem_build_diag() {
     done < <(find /lib/modules/"$k" -name 'nvidia-peermem.ko*' 2>/dev/null)
     ibc=$(modinfo -F filename ib_core 2>/dev/null)
     echo "== ib_core on disk: $ibc"
-    echo "   exports $sym version: $(ko_plain "$ibc" _elf_export_crc "$sym" 2>/dev/null || echo '(not found)')"
+    echo "   exports $sym version: $(ko_plain "$ibc" _elf_export_crc "$sym" 2>/dev/null || echo "(not found, or unreadable: zstd/xz installed? $(command -v zstd xz | paste -sd' '))")"
     echo "   srcversion on disk: $(modinfo -F srcversion ib_core 2>/dev/null)  loaded: $(cat /sys/module/ib_core/srcversion 2>/dev/null || echo '(not loaded)')"
     echo "   (if these differ, the loaded ib_core is an older copy, e.g. from the initramfs: update-initramfs -u and reboot)"
     echo "== other ib_core modules for $k:"
