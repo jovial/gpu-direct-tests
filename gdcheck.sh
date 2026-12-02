@@ -32,6 +32,7 @@ GDSIO_IO=1M
 GDSIO_THREADS=4
 NCCL_TESTS=""
 KEEP=0
+REDACT=1
 ASCII=0
 VERBOSE=0
 LOGDIR=""
@@ -58,6 +59,9 @@ Options:
       --nccl-tests DIR   Directory containing nccl-tests binaries (all_reduce_perf)
       --logdir DIR       Where to write command logs (default: ./gdcheck-<host>-<time>)
       --keep             Keep the test directory and gdsio files on the Weka mount
+      --no-redact        Don't redact the support bundle (.tgz). By default hostnames,
+                         usernames in paths, IPs, MACs/GUIDs, serials and UUIDs are
+                         replaced with placeholders; the log dir itself is never redacted
       --ascii            Use [PASS]/[FAIL] instead of tick/cross symbols
   -v, --verbose          Print extra detail
   -h, --help             This help
@@ -85,6 +89,7 @@ while [[ $# -gt 0 ]]; do
         --nccl-tests)    NCCL_TESTS=$2; shift 2 ;;
         --logdir)        LOGDIR=$2; shift 2 ;;
         --keep)          KEEP=1; shift ;;
+        --no-redact)     REDACT=0; shift ;;
         --ascii)         ASCII=1; shift ;;
         -v|--verbose)    VERBOSE=1; shift ;;
         -h|--help)       usage; exit 0 ;;
@@ -264,6 +269,122 @@ elif cmd == 'strict':
     cfg['logging']['dir'] = logdir
     cfg['logging']['level'] = 'INFO'
     json.dump(cfg, open(out, 'w'), indent=2)
+PYEOF
+
+# Redaction helper for the support bundle: copies the log dir, replacing identifying
+# values with consistent placeholders, and writes placeholder -> original to a map file.
+REDACT_PY="$LOGDIR/redact.py"
+cat >"$REDACT_PY" <<'PYEOF'
+import ipaddress, os, re, sys
+
+src, dst, mapfile = sys.argv[1:4]
+words = {'host': [], 'domain': [], 'user': []}
+for a in sys.argv[4:]:
+    kind, _, val = a.partition('=')
+    if kind in words and len(val) >= 3 and val not in words[kind]:
+        words[kind].append(val)
+
+# Extra names: the Weka cluster name and anything in /etc/hosts
+try:
+    m = re.search(r'^\s*cluster:\s*(\S+)', open(os.path.join(src, 'diag/weka-status.log')).read(), re.M)
+    if m:
+        words['host'].append(m.group(1))
+except OSError:
+    pass
+try:
+    for line in open('/etc/hosts'):
+        for n in line.split('#')[0].split()[1:]:
+            if len(n) >= 3 and not re.match(r'(localhost|ip6-)', n):
+                words['host'].append(n)
+except OSError:
+    pass
+
+maps = {}           # kind -> {original: placeholder}
+def ph(kind, orig, fmt):
+    d = maps.setdefault(kind, {})
+    if orig not in d:
+        d[orig] = fmt(len(d) + 1)
+    return d[orig]
+
+nets = {}
+def v4(m):
+    s = m.group(0)
+    try:
+        ip = ipaddress.IPv4Address(s)
+    except ValueError:
+        return s
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or s.startswith('255.') or s.startswith('0.'):
+        return s
+    net = s.rsplit('.', 1)[0]           # keep /24 grouping and the host octet
+    if net not in nets:
+        nets[net] = len(nets) + 1
+    new = '10.99.%d.%s' % (nets[net], s.rsplit('.', 1)[1])
+    maps.setdefault('ipv4', {})[s] = new
+    return new
+
+def v6(m):
+    s = m.group(0)
+    if s.count(':') < 2:
+        return s
+    try:
+        ip = ipaddress.IPv6Address(s)
+    except ValueError:
+        return s
+    if ip.is_loopback or ip.is_unspecified or int(ip) == 0:
+        return s
+    return ph('ipv6', s, lambda n: '2001:db8::%x' % n)
+
+RULES = [
+    # UUIDs (GPU/MIG UUIDs, Weka cluster GUID, filesystem UUIDs on the kernel command line)
+    (re.compile(r'(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])'),
+     lambda m: ph('uuid', m.group(0), lambda n: '00000000-0000-0000-0000-%012d' % n)),
+    # 'Serial Number : X', '[SN] Serial number: X'
+    (re.compile(r'(?i)(serial[ _]?(?:number|no)?\s*[:=]\s*)([^\s,;]+)'),
+     lambda m: m.group(1) + ph('serial', m.group(2), lambda n: 'SERIAL-%d' % n)),
+    # node_guid / sys_image_guid / port_guid values
+    (re.compile(r'(?i)(guid\S*\s*[:=]?\s*)((?:0x)?[0-9a-f]{4}(?::?[0-9a-f]{4}){3})(?![\w:])'),
+     lambda m: m.group(1) + ph('guid', m.group(2), lambda n: 'GUID-%d' % n)),
+    # MACs, IPoIB hardware addresses, PCIe Device Serial Numbers (xx-xx-..), perftest GIDs
+    (re.compile(r'(?i)(?<![\w:-])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?:[:-][0-9a-f]{2})*(?![\w:-])'),
+     lambda m: m.group(0) if len(set(re.sub('[:-]', '', m.group(0).lower()))) == 1   # ff:ff.., 00:00..
+     else ph('mac', m.group(0), lambda n: '02:00:00:00:%02x:%02x' % (n >> 8, n & 255))),
+    (re.compile(r'(?i)(?<![\w:])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:])'), v6),
+    # IPv4, but not version strings like OFED-24.10-4.1.4.0
+    (re.compile(r'(?<![\w.\-])\d{1,3}(?:\.\d{1,3}){3}(?![\w.\-])'), v4),
+]
+
+word_rules = []
+for kind, fmt, path_only in (('domain', lambda n: 'domain%d.example' % n, False),
+                             ('host', lambda n: 'host%d' % n, False),
+                             ('user', lambda n: 'user%d' % n, True)):
+    for w in sorted(words[kind], key=len, reverse=True):
+        if path_only:   # usernames only as path components ('will' is also an English word)
+            rx = re.compile(r'(?<=/)' + re.escape(w) + r'(?=/|\s|$|[\'"])', re.M)
+        else:
+            rx = re.compile(r'(?i)(?<![A-Za-z0-9])' + re.escape(w) + r'(?![A-Za-z0-9])')
+        word_rules.append((rx, (lambda k, o, f: lambda m: ph(k, o, f))(kind, w, fmt)))
+
+def redact(text):
+    for rx, fn in word_rules + RULES:
+        text = rx.sub(fn, text)
+    return text
+
+skip = {'.created-dirs', 'cufile_tool.py', 'redact.py', 'redaction-map.txt', 'redact-errors.log'}
+for root, dirs, files in os.walk(src):
+    rel = os.path.relpath(root, src)
+    os.makedirs(os.path.join(dst, rel), exist_ok=True)
+    for f in files:
+        if rel == '.' and f in skip:
+            continue
+        data = open(os.path.join(root, f), 'rb').read()
+        out = redact(data.decode('utf-8', 'surrogateescape')).encode('utf-8', 'surrogateescape')
+        open(os.path.join(dst, rel, f), 'wb').write(out)
+
+with open(mapfile, 'w') as fh:
+    fh.write('# gdcheck redaction map: placeholder -> original. Keep this file; do not share it.\n')
+    for kind, d in maps.items():
+        for orig, new in d.items():
+            fh.write('%-8s %-40s %s\n' % (kind, new, orig))
 PYEOF
 
 # ================================================================ checks ===
@@ -1106,16 +1227,46 @@ collect_diag() {
     return 0
 }
 
-# Tar up the log directory (next to it) so it's one file to copy off the node.
+# Tar up a copy of the log directory (next to it) so it's one file to copy off the
+# node. Redacted by default; the log directory itself keeps the real values.
 make_bundle() {
-    local parent base
+    local parent base host stage tgz u args=()
     parent=$(dirname "$LOGDIR") base=$(basename "$LOGDIR")
-    if tar czf "$LOGDIR.tgz" -C "$parent" --exclude="$base/.created-dirs" --exclude="$base/cufile_tool.py" "$base" 2>/dev/null; then
-        printf '  %sTo get help, send this file: %s%s\n' "$C_B" "$LOGDIR.tgz" "$C_0"
-        echo "  (It contains hostnames, IP addresses, hardware serials/GUIDs and mount paths; no passwords or keys)"
+    stage=$(mktemp -d) || { echo "  Couldn't create a temporary directory for the bundle"; return; }
+    if [[ $REDACT -eq 1 ]]; then
+        host=$(hostname -s)
+        base=${base//$host/host1}   # same placeholder the redactor gives the first host
+        args=("host=$(hostname -f 2>/dev/null)" "host=$host" "domain=$(hostname -d 2>/dev/null)")
+        for u in "${SUDO_USER:-}" "$(logname 2>/dev/null)" \
+                 $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null); do
+            [[ -n $u && $u != root ]] && args+=("user=$u")
+        done
+        for u in "${TESTDIRS[@]}"; do   # owner of the directory the GDS test ran in
+            args+=("user=$(stat -c %U "$(dirname "$u")" 2>/dev/null)")
+        done
+        if ! python3 "$REDACT_PY" "$LOGDIR" "$stage/$base" "$LOGDIR/redaction-map.txt" "${args[@]}" 2>"$LOGDIR/redact-errors.log"; then
+            echo "  Couldn't redact the logs (see $LOGDIR/redact-errors.log), so no bundle was made;"
+            echo "  re-run with --no-redact, or send the $LOGDIR directory after checking it"
+            rm -rf "$stage"
+            return
+        fi
     else
-        echo "  Couldn't create $LOGDIR.tgz; send the $LOGDIR directory instead"
+        cp -a "$LOGDIR" "$stage/$base" &&
+            rm -f "$stage/$base"/{.created-dirs,cufile_tool.py,redact.py,redaction-map.txt,redact-errors.log}
     fi
+    tgz="$parent/$base.tgz"
+    if tar czf "$tgz" -C "$stage" "$base" 2>/dev/null; then
+        printf '  %sTo get help, send this file: %s%s\n' "$C_B" "$tgz" "$C_0"
+        if [[ $REDACT -eq 1 ]]; then
+            echo "  (Redacted: hostnames, usernames in paths, IPs, MACs/GUIDs, serials and UUIDs are"
+            echo "   placeholders. $LOGDIR/redaction-map.txt maps them back; keep that file to yourself)"
+        else
+            echo "  (NOT redacted: it contains hostnames, IPs, hardware serials/GUIDs and paths; no passwords or keys)"
+        fi
+    else
+        echo "  Couldn't create $tgz; send the $LOGDIR directory instead"
+    fi
+    rm -rf "$stage"
 }
 
 # =================================================================== main ===

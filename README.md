@@ -43,8 +43,12 @@ Each node has its own `cufile.json` and PCIe topology, so run the checker on eve
 
 Every run writes `gdcheck-<host>-<time>/` (command logs, a plain-text `gdcheck-report.txt`, and
 `diag/` with dmesg, `nvidia-smi -q`, lspci, modinfo, `ibv_devinfo`, `cufile.json` and weka status)
-and packs it into `gdcheck-<host>-<time>.tgz`. That one file is all that's needed to diagnose a
-failure from elsewhere.
+and packs a copy into a `.tgz`. That one file is all that's needed to diagnose a failure from
+elsewhere. The copy is redacted by default: hostnames, usernames in paths, IPs (mapped to
+`10.99.<subnet>.<host>`, so /24 subnets stay grouped), MACs/GUIDs, serials and UUIDs become
+placeholders, and the tarball is named `gdcheck-host1-<time>.tgz`. The log directory keeps the
+real values, and its `redaction-map.txt` maps placeholders back (it is never bundled).
+`--no-redact` bundles the logs as they are.
 
 Options: `--only gdr|gds`, `--gpu N`, `--rdma-dev mlx5_X`, `--no-func` (config checks only),
 `--size/--io-size/--threads` (gdsio), `--nccl-tests DIR`, `--ascii`, `-v`. See `--help`.
