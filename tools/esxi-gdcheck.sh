@@ -110,14 +110,15 @@ case $ver in
 esac
 
 run vibs esxcli software vib list >/dev/null
-nv_vibs=$(grep -iE 'nvd|nvidia' "$LOGDIR/vibs.log" | awk '{print $1" "$2}')
+# By VIB name (column 1): the vendor column says NVIDIA for NIC/MFT VIBs too
+nv_vibs=$(awk 'NR > 2 && tolower($1) ~ /nvd|nvidia/ && tolower($1) !~ /nmlx|mlnx|mft|mst/ {print $1 " " $2}' "$LOGDIR/vibs.log")
 if [ -n "$nv_vibs" ]; then
     pass "NVIDIA host VIB(s) installed"
     echo "$nv_vibs" | while read -r l; do detail "$l"; done
 else
     fail "No NVIDIA vGPU Manager VIB installed" "vGPU needs the NVIDIA AI Enterprise / vGPU host driver VIB matching the guest driver's vGPU release"
 fi
-mlx_vibs=$(grep -iE 'nmlx|mlnx|mft' "$LOGDIR/vibs.log" | awk '{print $1" "$2}')
+mlx_vibs=$(awk 'NR > 2 && tolower($1) ~ /nmlx|mlnx|mft|mst/ {print $1 " " $2}' "$LOGDIR/vibs.log")
 if [ -n "$mlx_vibs" ]; then
     info "Mellanox/NVIDIA NIC VIB(s)"
     echo "$mlx_vibs" | while read -r l; do detail "$l"; done
@@ -128,7 +129,11 @@ section "GPU (host)"
 if command -v nvidia-smi >/dev/null 2>&1; then
     run nvidia-smi-q nvidia-smi -q >/dev/null
     drv=$(awk -F' *: *' '/^Driver Version/ {print $2; exit}' "$LOGDIR/nvidia-smi-q.log")
-    pass "nvidia-smi works, host driver ${drv:-?}" "The guest driver must come from the same vGPU release (e.g. host 580.x vGPU Manager with a 580.x guest driver)"
+    if [ -n "$drv" ]; then
+        pass "nvidia-smi works, host driver $drv" "The guest driver must come from the same vGPU release (e.g. host 580.x vGPU Manager with a 580.x guest driver)"
+    else
+        fail "nvidia-smi failed: $(sed -n 2p "$LOGDIR/nvidia-smi-q.log" | cut -c1-120)" "Is the vGPU Manager loaded? (vmkload_mod -l | grep nvidia; /etc/init.d/nvdGpuMgmtDaemon status)"
+    fi
     awk -F' *: *' '/^GPU [0-9A-Fa-f:.]+$/ {gpu=$0} /^ *Product Name/ && !p[gpu]++ {name[gpu]=$2}
                    /^ *Host VGPU Mode/ {print gpu " " name[gpu] ": host vGPU mode " $2}' \
         "$LOGDIR/nvidia-smi-q.log" | while read -r l; do detail "$l"; done
@@ -146,9 +151,14 @@ gtype=$(awk -F': *' '/Default Graphics Type/ {print $2}' "$LOGDIR/graphics-host.
 case $gtype in
     SharedPassthru) pass "Default graphics type: Shared Direct (SharedPassthru)" ;;
     "") info "Couldn't read the default graphics type (esxcli graphics host get)" ;;
-    *) warn "Default graphics type is $gtype" "vGPU needs Shared Direct: esxcli graphics host set --default-type SharedPassthru (or per GPU: esxcli graphics device set), then restart xorg/the host" ;;
+    *)  run graphics-devices esxcli graphics device list >/dev/null
+        if grep -q 'SharedPassthru' "$LOGDIR/graphics-devices.log"; then
+            pass "Default graphics type is $gtype, but GPU(s) are set to Shared Direct individually (esxcli graphics device list)"
+        else
+            warn "Default graphics type is $gtype" "vGPU needs Shared Direct: esxcli graphics host set --default-type SharedPassthru (or per GPU: esxcli graphics device set), then restart xorg/the host"
+        fi ;;
 esac
-run graphics-devices esxcli graphics device list >/dev/null
+[ -f "$LOGDIR/graphics-devices.log" ] || run graphics-devices esxcli graphics device list >/dev/null
 
 # ---------------------------------------------------------------- PCIe ---
 section "PCIe placement"
@@ -173,10 +183,12 @@ if [ -s "$LOGDIR/pci-gpu-nic.txt" ]; then
     # Physical GPUs and NIC PFs sharing a parent bridge (a PCIe switch) = best P2P path
     shared=$(awk -F'|' '$5==0 && $2 ~ /NVIDIA/ {g[$4]=1} $5==0 && $2 ~ /Mellanox/ {n[$4]=1}
                         END {for (x in g) if (x in n && x != "") print x}' "$LOGDIR/pci-gpu-nic.txt")
+    # Only direct parents are compared: a GPU and NIC under one switch usually hang off different
+    # downstream ports, so 'no shared parent' doesn't prove they're apart. Hence info, not a warning.
     if [ -n "$shared" ]; then
         pass "A GPU and a Mellanox NIC share a parent bridge ($shared): P2P can stay under one PCIe switch"
     else
-        warn "No GPU shares a parent bridge with a Mellanox NIC" "P2P then crosses the root complex (the guest sees this as PHB/SYS); it works but bandwidth depends on the CPU, and ACS on the path must allow it"
+        info "No GPU shares a direct parent bridge with a Mellanox NIC" "They may still be under one PCIe switch (different downstream ports); if they're on different root ports, P2P crosses the root complex (PHB/SYS in the guest) and ACS on the path must allow it"
     fi
 else
     info "No NVIDIA or Mellanox devices found in esxcli hardware pci list"
@@ -214,15 +226,32 @@ fi
 
 # ------------------------------------------------------------------ VMs ---
 section "VMs"
-run vms vim-cmd vmsvc/getallvms >/dev/null
-# getallvms: Vmid  Name  [datastore] dir/file.vmx  GuestOS  Version  Annotation
-sed 1d "$LOGDIR/vms.log" | while IFS= read -r line; do
-    vmid=$(echo "$line" | awk '{print $1}')
-    case $vmid in ''|*[!0-9]*) continue ;; esac
-    name=$(echo "$line" | sed -E 's/^[0-9]+ +(.*) +\[[^]]+\] .*$/\1/' | sed -E 's/ +$//')
-    ds=$(echo "$line" | sed -nE 's/^.*\[([^]]+)\] ([^ ]+\.vmx).*$/\1/p')
-    rel=$(echo "$line" | sed -nE 's/^.*\[([^]]+)\] ([^ ]+\.vmx).*$/\2/p')
-    [ -n "$ds" ] || continue
+# getallvms: Vmid  Name  [datastore] dir/file.vmx  GuestOS  Version  Annotation. Names and
+# paths may contain spaces and the Annotation is free text, so the raw listing isn't kept
+# (it's identifying): only "vmid|vmx path" goes in the logs. VM, datastore and folder names
+# are collected (outside the log dir) for the redactor.
+VMS_RAW=$(mktemp 2>/dev/null || echo "/tmp/esxi-gdcheck-vms.$$")
+NAMES=$(mktemp 2>/dev/null || echo "/tmp/esxi-gdcheck-names.$$")
+trap 'rm -f "$VMS_RAW" "$NAMES"' EXIT
+vim-cmd vmsvc/getallvms >"$VMS_RAW" 2>&1
+# vmid|name|datastore|path.vmx: name = up to the first " [", path = up to the first ".vmx"
+awk 'NR > 1 && $1 ~ /^[0-9]+$/ {
+        line = $0; id = $1
+        rest = substr(line, index(line, id) + length(id)); sub(/^ +/, "", rest)
+        b = index(rest, " ["); if (!b) next
+        name = substr(rest, 1, b - 1); sub(/ +$/, "", name)
+        rest = substr(rest, b + 2); e = index(rest, "] "); if (!e) next
+        ds = substr(rest, 1, e - 1); rest = substr(rest, e + 2)
+        v = index(rest, ".vmx"); if (!v) next
+        print id "|" name "|" ds "|" substr(rest, 1, v + 3)
+    }' "$VMS_RAW" >"$VMS_RAW.parsed"
+mv "$VMS_RAW.parsed" "$VMS_RAW"
+awk -F'|' '{print $1 "|[" $3 "] " $4}' "$VMS_RAW" >"$LOGDIR/vms.txt"
+# Words for the redactor: VM names, datastores, the vmx folder and file names
+awk -F'|' '{n = split($4, p, "/"); f = p[n]; sub(/\.vmx$/, "", f)
+            print $2; print $3; if (n > 1) print p[n - 1]; print f}' "$VMS_RAW" >>"$NAMES"
+
+while IFS='|' read -r vmid name ds rel; do
     [ -n "$VM" ] && [ "$name" != "$VM" ] && continue
     vmx="/vmfs/volumes/$ds/$rel"
     [ -r "$vmx" ] || { [ -n "$VM" ] && warn "$name: can't read $vmx"; continue; }
@@ -230,14 +259,23 @@ sed 1d "$LOGDIR/vms.log" | while IFS= read -r line; do
     kv=$(sed -nE 's/^[[:space:]]*([^=[:space:]]+)[[:space:]]*=[[:space:]]*"?([^"]*)"?.*$/\1=\2/p' "$vmx" \
          | awk '{i = index($0, "="); print tolower(substr($0, 1, i - 1)) substr($0, i)}')
     get() { echo "$kv" | awk -F= -v k="$(echo "$1" | tr 'A-Z' 'a-z')" '$1 == k {print substr($0, length(k) + 2); exit}'; }
+    dn=$(get displayName); [ -n "$dn" ] && echo "$dn" >>"$NAMES"
     vgpus=$(echo "$kv" | awk -F= '$1 ~ /^pcipassthru[0-9]+\.vgpu$/ {print $2}')
-    pt=$(echo "$kv" | awk -F= '$1 ~ /^pcipassthru[0-9]+\.(id|pfid|deviceid)$/ {print $1 "=" $2}')
+    # Passthrough devices other than vGPUs (a GPU or a NIC: the .vmx doesn't say which)
+    npt=$(echo "$kv" | awk -F= '$1 ~ /^pcipassthru[0-9]+\.present$/ && tolower($2) == "true" {sub(/\.present$/, "", $1); print $1}' \
+          | while read -r d; do echo "$kv" | grep -q "^$d\.vgpu=" || echo "$d"; done)
     sriov=$(echo "$kv" | awk -F= '$1 ~ /^ethernet[0-9]+\.virtualdev$/ && tolower($2) == "sriov" {sub(/\.virtualdev$/, "", $1); print $1}')
-    [ -z "$VM" ] && [ -z "$vgpus$pt$sriov" ] && continue
+    [ -z "$VM" ] && [ -z "$vgpus$npt$sriov" ] && continue
     echo x >>"$LOGDIR/.vms-found"
+    n_npt=$(echo "$npt" | grep -c .)
+    # GPU: a vGPU or any passthrough device; NIC: SR-IOV, or a passthrough device next to a
+    # vGPU, or a second passthrough device next to a passthrough GPU
+    has_gpu=0; has_nic=0
+    { [ -n "$vgpus" ] || [ "$n_npt" -gt 0 ]; } && has_gpu=1
+    { [ -n "$sriov" ] || { [ -n "$vgpus" ] && [ "$n_npt" -gt 0 ]; } || [ "$n_npt" -gt 1 ]; } && has_nic=1
     # Only the settings this checks: the rest of a .vmx (uuid.bios, MACs, paths) is identifying
     grep -iE '^[[:space:]]*(pciPassthru|ethernet[0-9]+\.(virtualDev|pfId)|memSize|sched\.mem\.|numvcpus|firmware|guestOS|virtualHW)' "$vmx" \
-        | grep -viE 'address|uuid' >"$LOGDIR/vmx-$vmid.txt" 2>/dev/null
+        | grep -viE 'address|uuid|displayName' >"$LOGDIR/vmx-$vmid.txt" 2>/dev/null
     out ""
     out "  VM $name (id $vmid, $vmx)"
     if [ -n "$vgpus" ]; then
@@ -250,17 +288,17 @@ sed 1d "$LOGDIR/vms.log" | while IFS= read -r line; do
     else
         info "$name: no vGPU (passthrough GPU or none)"
     fi
-    [ -n "$pt" ] && detail "passthrough: $(echo $pt)"
+    [ -n "$npt" ] && detail "passthrough device(s): $(echo $npt)"
     [ -n "$sriov" ] && detail "SR-IOV NIC(s): $(echo $sriov) ($(for e in $sriov; do printf '%s ' "$(get "$e.pfId")"; done | sed 's/ $//'))"
-    if [ -z "$pt$sriov" ]; then
-        warn "$name: no passed-through or SR-IOV NIC" "GPUDirect RDMA needs the RDMA NIC (PF or SR-IOV VF) passed through to the VM"
-    fi
+    [ "$has_nic" -eq 0 ] && warn "$name: no passed-through or SR-IOV NIC found" "GPUDirect RDMA needs the RDMA NIC (PF or SR-IOV VF) passed through to the VM"
     for k in pciPassthru.allowP2P pciPassthru.RelaxACSforP2P; do
         v=$(get "$k")
         if is_true "$v"; then
             pass "$name: $k = $v"
-        else
+        elif [ "$has_gpu" -eq 1 ] && [ "$has_nic" -eq 1 ]; then
             fail "$name: $k = ${v:-not set}" "Needed for P2P between the GPU and the NIC in the VM: set $k = \"TRUE\" in the VM's advanced settings (VM powered off)"
+        else
+            info "$name: $k = ${v:-not set} (only matters with both a GPU and an RDMA NIC in the VM)"
         fi
     done
     v=$(get pciPassthru.use64bitMMIO); s=$(get pciPassthru.64bitMMIOSizeGB)
@@ -271,12 +309,12 @@ sed 1d "$LOGDIR/vms.log" | while IFS= read -r line; do
     else
         warn "$name: memory not fully reserved (memSize ${mem:-?} MB, sched.mem.min ${min:-0})" "Passthrough and vGPU VMs need all guest memory reserved ('Reserve all guest memory')"
     fi
-done
+done <"$VMS_RAW"
 [ -s "$LOGDIR/.vms-found" ] || {
     if [ -n "$VM" ]; then fail "VM '$VM' not found (vim-cmd vmsvc/getallvms)"
     else info "No VM with a vGPU, passthrough or SR-IOV device"; fi
 }
-# The loop above ran in a subshell (pipe), so recount its results from the report
+# Recount from the report (robust whatever ran in a subshell)
 N_PASS=$(grep -c '^  \[PASS\]' "$REPORT"); N_FAIL=$(grep -c '^  \[FAIL\]' "$REPORT"); N_WARN=$(grep -c '^  \[WARN\]' "$REPORT")
 rm -f "$LOGDIR/.vms-found"
 
@@ -302,7 +340,8 @@ bundle_error() {
 parent=$(dirname "$LOGDIR"); base=$(basename "$LOGDIR")
 STAGE=$(mktemp -d 2>/dev/null || { d=/tmp/esxi-gdcheck.$$; mkdir -m 700 "$d" && echo "$d"; }) \
     || bundle_error "couldn't create a temporary directory"
-trap 'rm -rf "$STAGE"' EXIT INT TERM
+trap 'rm -rf "$STAGE" "$VMS_RAW" "$NAMES"' EXIT
+trap 'exit 130' INT TERM
 if [ $REDACT -eq 1 ]; then
     for g in "$GDCHECK" "$SELF_DIR/gdcheck.sh" "$SELF_DIR/../gdcheck.sh"; do
         [ -n "$g" ] && [ -r "$g" ] && { GDCHECK=$g; break; }
@@ -314,9 +353,7 @@ if [ $REDACT -eq 1 ]; then
     [ -s "$LOGDIR/redact.py" ] || bundle_error "couldn't extract the redactor from $GDCHECK"
     # VM names are identifying too: redact them like hostnames
     set -- "self=$HOST" "host=$(hostname 2>/dev/null)" "domain=$(hostname -d 2>/dev/null)"
-    sed 1d "$LOGDIR/vms.log" | sed -nE 's/^[0-9]+ +(.*[^ ]) +\[[^]]+\] .*$/\1/p' >"$STAGE/.vmnames"
-    while IFS= read -r n; do set -- "$@" "host=$n"; done <"$STAGE/.vmnames"   # not a pipe: keeps set --
-    rm -f "$STAGE/.vmnames"
+    while IFS= read -r n; do [ -n "$n" ] && set -- "$@" "host=$n"; done <"$NAMES"   # not a pipe: keeps set --
     # base names its own output dir after itself; the redactor skips these helper files
     base=$("$PY" -I "$LOGDIR/redact.py" "$LOGDIR" "$STAGE" "$LOGDIR/redaction-map.txt" "$base" "$@" 2>"$LOGDIR/redact-errors.log") \
         && [ -n "$base" ] && [ -d "$STAGE/$base" ] \

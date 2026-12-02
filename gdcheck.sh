@@ -152,6 +152,14 @@ run() {
     } >"$LOGDIR/$name.log" 2>&1
 }
 
+# Kernel messages since a point: kmsg_mark prints the timestamp of the newest line, kmsg_since
+# MARK the lines after it. Timestamps, not line counts, so it works when the ring buffer is full.
+kmsg_mark() { dmesg 2>/dev/null | tail -1 | sed -nE 's/^\[ *([0-9]+\.[0-9]+)\].*/\1/p'; }
+kmsg_since() {
+    dmesg 2>/dev/null | awk -v m="${1:-0}" 'match($0, /^\[ *[0-9]+\.[0-9]+\]/) {
+        if (substr($0, 2, RLENGTH - 2) + 0 > m + 0) print }'
+}
+
 # Normalise nvidia-smi bus id 00000000:3B:00.0 -> 0000:3b:00.0
 norm_bdf() { local b=${1,,}; echo "${b: -12}"; }
 
@@ -180,9 +188,22 @@ PERF_PID=""
 STAGE=""         # temporary directory make_bundle builds the .tgz in
 
 cleanup() {
-    [[ -n $PERF_PID ]] && kill "$PERF_PID" 2>/dev/null
+    if [[ -n $PERF_PID ]]; then
+        # PERF_PID is the subshell running 'timeout ib_write_bw': stop timeout (which stops
+        # ib_write_bw) too, so nothing keeps nvidia_peermem busy
+        pkill -P "$PERF_PID" 2>/dev/null
+        kill "$PERF_PID" 2>/dev/null
+        wait "$PERF_PID" 2>/dev/null
+    fi
     [[ -n $STAGE ]] && rm -rf -- "$STAGE"   # bundle staging dir, if interrupted
-    [[ $PEERMEM_TRIAL -eq 1 ]] && modprobe -r nvidia_peermem 2>/dev/null   # leave the node as we found it
+    # Leave the node as we found it: unload nvidia_peermem if this run loaded it. rmmod, not
+    # modprobe -r, which would also unload nvidia if nothing else uses it.
+    if [[ $PEERMEM_TRIAL -eq 1 && -d /sys/module/nvidia_peermem ]]; then
+        local i
+        for i in 1 2 3 4 5; do rmmod nvidia_peermem 2>/dev/null && break; sleep 1; done
+        [[ -d /sys/module/nvidia_peermem ]] && \
+            echo "$PROG: couldn't unload nvidia_peermem, which this run loaded for testing: run 'rmmod nvidia_peermem'" >&2
+    fi
     if [[ -n $RW_STATS_ORIG && -w /sys/module/nvidia_fs/parameters/rw_stats_enabled ]]; then
         echo "$RW_STATS_ORIG" >/sys/module/nvidia_fs/parameters/rw_stats_enabled 2>/dev/null
     fi
@@ -785,22 +806,26 @@ check_gdr() {
         pass "Legacy nv_peer_mem module loaded"
     elif modinfo nvidia_peermem >/dev/null 2>&1; then
         warn "nvidia_peermem installed but not loaded" "modprobe nvidia_peermem; persist it in /etc/modules-load.d/gpudirect.conf (install-deps.sh does). 'Invalid argument' means the driver wasn't built against MLNX/DOCA-OFED"
-        # Trial load to show whether it *can* load (and why not), then unload again so
-        # the node is left as we found it.
         # Trial load: shows whether it *can* load (and why not). If it does, keep it for this
         # run so the GPUDirect RDMA and GDS tests use it, and unload it on exit (cleanup).
         if [[ $EUID -eq 0 ]]; then
-            local err kmsg hint
+            local err kmsg hint mark
+            mark=$(kmsg_mark)
+            PEERMEM_TRIAL=1   # before loading: a Ctrl-C during modprobe must still unload it
             if run peermem-trial-load 30 modprobe nvidia_peermem; then
-                PEERMEM=1 PEERMEM_TRIAL=1
+                PEERMEM=1
                 info "Loaded nvidia_peermem for this run's tests (unloaded again at exit)" "It loads fine, so it only needs loading at boot: /etc/modules-load.d/gpudirect.conf"
             else
+                PEERMEM_TRIAL=0
                 err=$(grep -v '^\$' "$LOGDIR/peermem-trial-load.log" | head -1)
-                kmsg=$(dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2)
-                printf '%s\n' "--- dmesg:" "$kmsg" >>"$LOGDIR/peermem-trial-load.log"
-                if grep -q 'disagrees about version of symbol' <<<"$kmsg"; then
-                    hint="It was built against a different ib_core than the loaded OFED one (symbol version mismatch). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms install --force nvidia/$(modinfo -F version nvidia 2>/dev/null) -k $(uname -r); then modprobe nvidia_peermem"
-                elif grep -q 'Unknown symbol' <<<"$kmsg"; then
+                # only what this load attempt logged, not older failures
+                kmsg=$(kmsg_since "$mark" | grep 'nvidia_peermem:')
+                printf '%s\n' "--- dmesg from this load attempt:" "$kmsg" >>"$LOGDIR/peermem-trial-load.log"
+                if grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client' <<<"$kmsg"; then
+                    hint="It was built against a different ib_core than the loaded OFED one (symbol version mismatch). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms install --force nvidia/$(modinfo -F version nvidia 2>/dev/null) -k $(uname -r); then modprobe nvidia_peermem. (If OFED was upgraded since boot, reboot first: the old ib_core may still be loaded)"
+                elif grep -q 'disagrees about version of symbol' <<<"$kmsg"; then
+                    hint="It doesn't match a loaded module ($(sed -n 's/.*disagrees about version of symbol \([^ ]*\).*/\1/p' <<<"$kmsg" | head -1)): rebuild the NVIDIA driver DKMS modules for $(uname -r), or reboot if the driver was updated since boot"
+                elif grep -q 'Unknown symbol ib_' <<<"$kmsg"; then
                     hint="The loaded ib_core doesn't export the peer-memory API: the inbox RDMA stack is loaded rather than OFED's, or there is no OFED. install-deps.sh diagnoses which (often: update-initramfs -u, then reboot)"
                 else
                     hint="Usually means it wasn't built against the running MLNX/DOCA-OFED: rebuild the NVIDIA driver DKMS after OFED (install-deps.sh does)"
@@ -836,7 +861,11 @@ check_gdr() {
         local m=()
         [[ $PEERMEM -eq 1 ]] && m+=(peermem)
         [[ $DMABUF -eq 1 ]] && m+=(dmabuf)
-        pass "GPUDirect RDMA mechanism available: ${m[*]}"
+        if [[ $IS_VGPU -eq 1 && $PEERMEM -eq 0 ]]; then
+            warn "GPUDirect RDMA mechanism: only DMA-BUF, which vGPUs usually don't support" "Get nvidia_peermem loading; the functional test below shows whether DMA-BUF works"
+        else
+            pass "GPUDirect RDMA mechanism available: ${m[*]}$([[ $PEERMEM_TRIAL -eq 1 ]] && echo ' (nvidia_peermem loaded for this run only)')"
+        fi
     else
         fail "No GPUDirect RDMA mechanism (neither nvidia_peermem nor DMA-BUF)" "Load nvidia_peermem (needs DOCA/MLNX-OFED) or switch to the open GPU kernel modules for DMA-BUF; see docs/blockers.md"
     fi
@@ -1212,8 +1241,8 @@ check_gds_functional() {
         echo 1 >"$ctl"
     fi
 
-    local dir i ok=1 sfx="" kn0 pin
-    kn0=$(dmesg 2>/dev/null | wc -l)
+    local dir i ok=1 sfx="" mark pin
+    mark=$(kmsg_mark)
     for i in "${!TESTDIRS[@]}"; do
         dir=${TESTDIRS[$i]}
         [[ ${#TESTDIRS[@]} -gt 1 ]] && sfx="-$((i + 1))"
@@ -1227,8 +1256,8 @@ check_gds_functional() {
     [[ -n $compat ]] && warn "cufile log mentions compat mode" "$compat"
     # Kernel messages logged during the GDS I/O (nvidia-fs pinning errors explain cuFile's
     # 'cuFileBufRegister ... nvfs internal driver error')
-    dmesg 2>/dev/null | tail -n +"$((kn0 + 1))" >"$LOGDIR/gds-dmesg.log"
-    pin=$(grep -m1 -oE 'nvfs_pin_gpu_pages:[0-9]+ Error ret -?[0-9]+ invoking [a-z0-9_]+' "$LOGDIR/gds-dmesg.log")
+    kmsg_since "$mark" >"$LOGDIR/gds-dmesg.log"
+    pin=$(grep -m1 -oE 'nvfs_pin_gpu_pages[: 0-9]*Error ret -?[0-9]+ invoking [a-z0-9_]+' "$LOGDIR/gds-dmesg.log")
     if [[ -n $pin ]]; then
         local vg="Check BAR1 size and that nvidia-fs was built for this driver (nvidia-fs-dkms)"
         [[ $IS_VGPU -eq 1 ]] && vg="This GPU is a vGPU: it needs P2P enabled/supported for the vGPU on the host (docs/blockers.md#nvidia-vgpu)"

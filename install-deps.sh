@@ -169,7 +169,9 @@ perftest_has_cuda() { grep -q -- '--use_cuda' <<<"$(perftest_help "$1")"; }
 #   HOLD <pkg>                    apt-mark hold added by the run
 #   FILE_NEW <path>               file created; FILE_REPLACED <path>: original saved under $BACKUP_DIR
 #   FILE_SUM <path> <sum>         what the run left in the file (later edits by hand are kept)
-#   SERVICE_ENABLED <unit>  DIR_NEW <dir>  DKMS_REBUILT  INITRAMFS_UPDATED <kver>
+#   SERVICE_ENABLED <unit>  DIR_NEW <dir>  DKMS_REBUILT <kver>  INITRAMFS_UPDATED <kver>
+#   (DKMS_REBUILT without a kernel is from an older version of this script, which could have run
+#   on any kernel: --uninstall then rebuilds for every installed kernel that has the modules)
 record() { mkdir -p "$STATE_DIR"; printf '%s\n' "$*" >>"$STATE"; }
 TOUCHED=()
 file_sum() {
@@ -258,13 +260,17 @@ ofed_diagnose() {
     fi
 }
 
-# Returns 0, with PEERMEM_STALE_WHY set, if the nvidia_peermem built for $KVER can't load
-# against OFED's ib_core: its symbol version (CRC) for ib_register_peer_memory_client doesn't
-# match OFED's (built before OFED, or against another OFED version), or it doesn't use the
-# peer-memory API at all. Rebuilding the nvidia DKMS module with OFED installed fixes both.
+# Returns 0, with PEERMEM_STALE_WHY set, if rebuilding the nvidia DKMS module would fix
+# nvidia_peermem for $KVER: its symbol version (CRC) for ib_register_peer_memory_client differs
+# from the one in the OFED Module.symvers a rebuild would use (it was built before OFED, or
+# against another OFED version), or it doesn't use the peer-memory API at all.
+# Sets PEERMEM_SYMVERS_BAD=1 (returning 1) if it already matches that Module.symvers but the
+# kernel still rejects it: then that Module.symvers isn't the loaded OFED's, and a rebuild won't help.
+# Call ofed_diagnose first: the kernel's verdict is only used when OFED's ib_core is the loaded one.
 peermem_stale() {
-    local ko mv crc sv found=0
-    PEERMEM_STALE_WHY=""
+    local ko mv crc sv="" d disagree=0
+    PEERMEM_STALE_WHY="" PEERMEM_SYMVERS=""
+    PEERMEM_SYMVERS_BAD=0
     ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     [[ -n $ko && -r $ko ]] || return 1
     mv=$(modprobe --dump-modversions "$ko" 2>/dev/null || true)
@@ -274,20 +280,27 @@ peermem_stale() {
         PEERMEM_STALE_WHY="was built without OFED's peer-memory API (before OFED was installed)"
         return 0
     fi
-    # The kernel's own verdict, if nvidia_peermem's most recent load attempt was rejected
-    if dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2 | grep -q 'disagrees about version of symbol'; then
-        PEERMEM_STALE_WHY="was built against a different ib_core than the loaded OFED one (dmesg: 'disagrees about version of symbol ib_register_peer_memory_client')"
+    # The kernel's verdict on the most recent load attempt, if OFED's ib_core is what's loaded
+    if [[ ${OFED_DIAG:-} == ok ]] && dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2 \
+            | grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client'; then
+        disagree=1
+    fi
+    # The Module.symvers NVIDIA's nvidia-peermem build takes OFED's symbols from: the first
+    # of these directories that exists (as in its Kbuild)
+    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
+        if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && sv=$d/Module.symvers; break; fi
+    done
+    PEERMEM_SYMVERS=$sv
+    if [[ -n $sv ]]; then
+        if awk -v c="$crc" '$2 == "ib_register_peer_memory_client" && tolower($1) == c {m = 1} END {exit !m}' "$sv"; then
+            [[ $disagree -eq 1 ]] && PEERMEM_SYMVERS_BAD=1
+            return 1
+        fi
+        PEERMEM_STALE_WHY="was built against a different OFED (its ib_register_peer_memory_client symbol version $crc isn't the one in $sv)"
         return 0
     fi
-    # Otherwise compare with the CRC in OFED's Module.symvers (where NVIDIA's build takes it from)
-    for sv in /usr/src/ofa_kernel/*/"$KVER"/Module.symvers /usr/src/ofa_kernel/"$KVER"/Module.symvers \
-              /usr/src/ofa_kernel/default/Module.symvers; do
-        [[ -r $sv ]] || continue
-        found=1
-        awk -v c="$crc" '$2 == "ib_register_peer_memory_client" && tolower($1) == c {m = 1} END {exit !m}' "$sv" && return 1
-    done
-    if [[ $found -eq 1 ]]; then
-        PEERMEM_STALE_WHY="was built against a different OFED (its ib_register_peer_memory_client symbol version $crc isn't in OFED's Module.symvers)"
+    if [[ $disagree -eq 1 ]]; then
+        PEERMEM_STALE_WHY="was built against a different ib_core than the loaded OFED one (dmesg: 'disagrees about version of symbol ib_register_peer_memory_client')"
         return 0
     fi
     return 1
@@ -448,7 +461,9 @@ do_uninstall() {
     local t a b c p f cur rec d
     # The first record for a package/file is its state before any run of this script.
     declare -A ORIG=() FKIND=() FSUM=() HELD=() SVC=() DIRS=()
-    local dkms_rebuilt=0 initramfs=0 forder=()
+    # Kernels whose DKMS modules / initramfs a run changed: runs may have been on different kernels
+    declare -A DKMS_K=() INITRD_K=()
+    local forder=() k
     while read -r t a b c; do
         case $t in
             PKG_NEW)                 [[ -v "ORIG[$a]" ]] || ORIG[$a]=NONE ;;
@@ -458,8 +473,14 @@ do_uninstall() {
             FILE_SUM)                FSUM[$a]=$b ;;
             SERVICE_ENABLED)         SVC[$a]=1 ;;
             DIR_NEW)                 DIRS[$a]=1 ;;
-            DKMS_REBUILT)            dkms_rebuilt=1 ;;
-            INITRAMFS_UPDATED)       initramfs=1 ;;
+            DKMS_REBUILT)
+                if [[ -n $a ]]; then DKMS_K[$a]=1
+                else   # older record without the kernel: every kernel nvidia is DKMS-built for
+                    while read -r k; do [[ -n $k ]] && DKMS_K[$k]=1; done < <(dkms status nvidia 2>/dev/null \
+                        | sed -nE 's|^nvidia/[^,]+, ([^,]+), [^:]+: installed.*|\1|p' | sort -u)
+                    DKMS_K[$KVER]=1
+                fi ;;
+            INITRAMFS_UPDATED)       INITRD_K[${a:-$KVER}]=1 ;;
         esac
     done <"$STATE"
     : "$c"
@@ -477,6 +498,8 @@ do_uninstall() {
     for f in "${forder[@]}"; do
         cur=$(file_sum "$f"); rec=${FSUM[$f]:-}
         [[ ${FKIND[$f]} == FILE_NEW && $cur == missing ]] && continue
+        # Already the original again (an earlier --uninstall restored it, then stopped): nothing to do
+        [[ ${FKIND[$f]} == FILE_REPLACED && $cur == "$(file_sum "$BACKUP_DIR$f")" ]] && continue
         if [[ -n $rec && $cur != missing && $cur != "$rec" ]]; then
             keepfiles+=("$f")         # changed by hand since: leave it
             continue
@@ -486,6 +509,16 @@ do_uninstall() {
     done
     for p in "${!SVC[@]}"; do systemctl is-enabled "$p" >/dev/null 2>&1 && svcs+=("$p"); done
     for d in "${!DIRS[@]}"; do [[ -e $d ]] && dirs+=("$d"); done
+    # Only kernels that are still installed; DKMS needs their headers to build
+    local dkms_k=() initrd_k=() gone_k=()
+    for k in "${!DKMS_K[@]}"; do
+        if [[ -d /lib/modules/$k/build ]]; then dkms_k+=("$k")
+        elif [[ -d /lib/modules/$k ]]; then warn "DKMS modules for kernel $k were rebuilt against OFED, but its headers are gone: install linux-headers-$k and run dkms autoinstall -k $k after this"
+        else gone_k+=("$k"); fi
+    done
+    for k in "${!INITRD_K[@]}"; do
+        if [[ -e /boot/initrd.img-$k ]]; then initrd_k+=("$k"); else gone_k+=("$k"); fi
+    done
 
     step "Undo the changes recorded in $STATE"
     local n=0
@@ -495,9 +528,10 @@ do_uninstall() {
     [[ ${#restorefiles[@]} -gt 0 ]] && { n=$((n + 1)); echo "    $n. Put back the original of files it overwrote (from $BACKUP_DIR):"; list_block "${restorefiles[@]}"; }
     [[ ${#remove[@]} -gt 0 ]]       && { n=$((n + 1)); echo "    $n. Purge ${#remove[@]} package(s) it installed (incl. dependencies it pulled in):"; list_block "${remove[@]}"; }
     [[ ${#restore[@]} -gt 0 ]]      && { n=$((n + 1)); echo "    $n. Return ${#restore[@]} package(s) it upgraded/removed to their previous version:"; list_block "${restore[@]}"; }
-    [[ $dkms_rebuilt -eq 1 ]]       && { n=$((n + 1)); echo "    $n. Rebuild the remaining nvidia / nvidia-fs DKMS modules (they were rebuilt against OFED)"; }
+    [[ ${#dkms_k[@]} -gt 0 ]]       && { n=$((n + 1)); echo "    $n. Rebuild the remaining nvidia / nvidia-fs DKMS modules (they were rebuilt against OFED) for kernel(s):"; list_block "${dkms_k[@]}"; }
     [[ $grub -eq 1 ]]               && { n=$((n + 1)); echo "    $n. update-grub (kernel cmdline change removed)"; }
-    [[ $initramfs -eq 1 ]]          && { n=$((n + 1)); echo "    $n. update-initramfs -u -k $KVER (so the initramfs no longer has OFED's modules)"; }
+    [[ ${#initrd_k[@]} -gt 0 ]]     && { n=$((n + 1)); echo "    $n. update-initramfs -u for kernel(s) below (so their initramfs no longer has OFED's modules):"; list_block "${initrd_k[@]}"; }
+    [[ ${#gone_k[@]} -gt 0 ]]       && echo "  (Kernel(s) no longer installed, nothing to redo for them: $(printf '%s\n' "${gone_k[@]}" | sort -u | paste -sd' '))"
     [[ ${#dirs[@]} -gt 0 ]]         && { n=$((n + 1)); echo "    $n. Delete the source/build directory it created:"; list_block "${dirs[@]}"; }
     if [[ ${#keepfiles[@]} -gt 0 ]]; then
         echo "  ${Y}Kept${N} (changed by hand after this script wrote them; remove or restore yourself):"
@@ -575,18 +609,22 @@ do_uninstall() {
         apt-get install -y --purge --allow-downgrades --allow-change-held-packages "${args[@]}"
         ok "packages removed / restored"
     fi
-    if [[ $dkms_rebuilt -eq 1 ]]; then
-        local mod mv
+    local mod mv
+    for k in "${dkms_k[@]}"; do
         for mod in nvidia nvidia-fs; do
             while read -r mv; do
                 [[ -n $mv ]] || continue
-                info "dkms install --force $mod/$mv -k $KVER"
-                dkms install --force "$mod/$mv" -k "$KVER" || warn "DKMS rebuild of $mod/$mv failed"
+                info "dkms install --force $mod/$mv -k $k"
+                dkms install --force "$mod/$mv" -k "$k" || warn "DKMS rebuild of $mod/$mv for $k failed"
             done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
         done
-    fi
+    done
     [[ $grub -eq 1 ]] && update-grub
-    if [[ $initramfs -eq 1 ]] && command -v update-initramfs >/dev/null; then update-initramfs -u -k "$KVER"; fi
+    if command -v update-initramfs >/dev/null; then
+        for k in "${initrd_k[@]}"; do update-initramfs -u -k "$k" || warn "update-initramfs for $k failed"; done
+    elif [[ ${#initrd_k[@]} -gt 0 ]]; then
+        warn "update-initramfs not found: regenerate the initramfs for ${initrd_k[*]} yourself"
+    fi
     for d in "${dirs[@]}"; do rm -rf -- "$d"; done
     trap - ERR
 
@@ -690,6 +728,7 @@ if dkms status nvidia 2>/dev/null | grep -q "$KVER" || [[ $DRV_KO == */updates/d
 fi
 mapfile -t PREBUILT < <(installed_matching 'linux-modules-nvidia-*')
 PEERMEM_OK=0
+PEERMEM_SYMVERS_BAD=0 PEERMEM_SYMVERS="" PEERMEM_STALE_WHY=""
 [[ -d /sys/module/nvidia_peermem ]] && PEERMEM_OK=1
 OFED_ANY=$(( OFED_PRESENT || OFED_PLANNED ))
 
@@ -836,13 +875,16 @@ if [[ -n $DRV_DKMS && $OFED_PLANNED -eq 1 ]]; then
 elif [[ -r /proc/driver/nvidia-fs/stats && $OFED_PRESENT -eq 1 ]] && grep -qi 'PeerDirect Supported: *False' /proc/driver/nvidia-fs/stats; then
     FORCE_DKMS=1
     info_rebuild="nvidia-fs was built without PeerDirect (built before OFED)"
-elif [[ -n $DRV_DKMS && $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem && ${OFED_DIAG:-} != missing ]] && peermem_stale; then
-    # (OFED_DIAG=missing already plans do_ofed_kmods, which rebuilds the driver too)
+elif [[ -n $DRV_DKMS && $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem && ${OFED_DIAG:-} == @(ok|notloaded) ]] && peermem_stale; then
+    # (missing: do_ofed_kmods already rebuilds the driver; stale/initramfs: the fix is a reboot/initramfs)
     FORCE_DKMS=1
     warn "nvidia_peermem $PEERMEM_STALE_WHY, so 'modprobe nvidia_peermem' fails with 'Invalid argument'"
     info_rebuild="nvidia_peermem doesn't match OFED's ib_core"
 else
     info_rebuild="requested with --rebuild-dkms"
+fi
+if [[ $FORCE_DKMS -eq 0 && ${PEERMEM_SYMVERS_BAD:-0} -eq 1 ]]; then
+    warn "nvidia_peermem matches OFED's $PEERMEM_SYMVERS but the loaded OFED ib_core rejects it ('disagrees about version of symbol' in dmesg): that Module.symvers isn't from the installed OFED, so a rebuild won't help. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
 fi
 [[ $FORCE_DKMS -eq 1 ]] && plan "Rebuild nvidia + nvidia-fs DKMS modules for $KVER against OFED ($info_rebuild)" do_dkms_rebuild
 
@@ -1168,7 +1210,7 @@ do_dkms_rebuild() {
             n=$((n + 1))
         done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
     done
-    [[ $n -gt 0 ]] && record DKMS_REBUILT
+    [[ $n -gt 0 ]] && record "DKMS_REBUILT $KVER"
     [[ $n -gt 0 ]] || warn "No nvidia / nvidia-fs DKMS modules found to rebuild (dkms status): if the driver isn't DKMS-built, reinstall it after OFED"
     NEED_REBOOT=1
 }
@@ -1276,17 +1318,19 @@ for m in nvidia "${MODS[@]}"; do
         ok "$m loaded"
     else
         msg=$(modprobe "$m" 2>&1 | tail -1 || true)
-        if [[ $m == nvidia_peermem ]] && peermem_stale; then
+        [[ $m == nvidia_peermem ]] && ofed_diagnose
+        if [[ $m == nvidia_peermem && -n $OFED_DIAG_MSG ]]; then
+            # The loaded RDMA stack isn't (the installed) OFED's: e.g. OFED installed/upgraded
+            # since boot. A reboot (or initramfs update) fixes that, not a rebuild.
+            warn "nvidia_peermem did not load ($msg): $OFED_DIAG_MSG"
+        elif [[ $m == nvidia_peermem ]] && peermem_stale; then
+            warn "nvidia_peermem did not load ($msg): it $PEERMEM_STALE_WHY. Re-run with --rebuild-dkms"
+        elif [[ $m == nvidia_peermem && $PEERMEM_SYMVERS_BAD -eq 1 ]]; then
             # A DKMS rebuild doesn't need a reboot for nvidia_peermem (the loaded nvidia module is the
-            # same version), so still failing after one means the build used the wrong OFED symbols.
-            if [[ $FORCE_DKMS -eq 1 ]]; then
-                warn "nvidia_peermem did not load ($msg): even after the rebuild it $PEERMEM_STALE_WHY. The build took its OFED symbols from /usr/src/ofa_kernel (x86_64/$KVER, $KVER or default, first found): check that is the installed OFED version's, e.g. reinstall mlnx-ofed-kernel-dkms, then re-run with --rebuild-dkms"
-            else
-                warn "nvidia_peermem did not load ($msg): it $PEERMEM_STALE_WHY. Re-run with --rebuild-dkms"
-            fi
+            # same version), so failing like this means the build used the wrong OFED symbols.
+            warn "nvidia_peermem did not load ($msg): it matches $PEERMEM_SYMVERS, but the loaded OFED ib_core disagrees, so that Module.symvers isn't from the installed OFED. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
         elif [[ $m == nvidia_peermem && $NEED_REBOOT -eq 0 ]]; then
-            ofed_diagnose
-            warn "nvidia_peermem did not load ($msg)${OFED_DIAG_MSG:+: $OFED_DIAG_MSG}"
+            warn "nvidia_peermem did not load ($msg)"
         else
             warn "$m did not load now ($msg); expected until reboot if the driver/OFED was just installed"
         fi
