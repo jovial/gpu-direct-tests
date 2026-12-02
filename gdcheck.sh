@@ -175,9 +175,11 @@ GDSCHECK=""
 CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
 RW_STATS_ORIG=""
 PERF_PID=""
+STAGE=""         # temporary directory make_bundle builds the .tgz in
 
 cleanup() {
     [[ -n $PERF_PID ]] && kill "$PERF_PID" 2>/dev/null
+    [[ -n $STAGE ]] && rm -rf -- "$STAGE"   # bundle staging dir, if interrupted
     if [[ -n $RW_STATS_ORIG && -w /sys/module/nvidia_fs/parameters/rw_stats_enabled ]]; then
         echo "$RW_STATS_ORIG" >/sys/module/nvidia_fs/parameters/rw_stats_enabled 2>/dev/null
     fi
@@ -278,25 +280,41 @@ REDACT_PY="$LOGDIR/redact.py"
 cat >"$REDACT_PY" <<'PYEOF'
 import ipaddress, os, re, sys
 
-src, dst, mapfile = sys.argv[1:4]
-words = {'host': [], 'domain': [], 'user': []}
-for a in sys.argv[4:]:
-    kind, _, val = a.partition('=')
-    if kind in words and len(val) >= 3 and val not in words[kind]:
+# Usage: redact.py SRC DSTPARENT MAPFILE BASENAME [self=H] [host=H] [domain=D] [user=U]...
+# Writes a redacted copy of SRC to DSTPARENT/<redacted BASENAME> and prints that name.
+src, dstparent, mapfile, base = sys.argv[1:5]
+
+# Generic names that are never redacted: as a host/user name they identify nothing, and
+# replacing them would mangle unrelated text (os-release, library paths, product names).
+GENERIC = {'localhost', 'localdomain', 'localhost.localdomain', 'ubuntu', 'debian', 'rocky',
+           'rhel', 'centos', 'fedora', 'almalinux', 'linux', 'weka', 'storage', 'nvidia', 'cuda',
+           'gpu', 'node', 'host', 'admin', 'user', 'test', 'root', 'nobody', 'daemon', 'local',
+           'lib', 'share', 'bin', 'opt', 'data', 'home', 'mnt', 'tmp', 'var', 'usr', 'etc',
+           'cloud-user', 'ec2-user', 'centos', 'rocky', 'none', 'unknown', 'example', 'mellanox'}
+
+words = {'self': [], 'host': [], 'domain': [], 'user': []}
+def add(kind, val):
+    val = val.strip()
+    if len(val) >= 3 and val.lower() not in GENERIC and not val.startswith(('localhost', 'ip6-')) \
+            and val not in words[kind]:
         words[kind].append(val)
+
+for a in sys.argv[5:]:
+    kind, _, val = a.partition('=')
+    if kind in words:
+        add(kind, val)
 
 # Extra names: the Weka cluster name and anything in /etc/hosts
 try:
     m = re.search(r'^\s*cluster:\s*(\S+)', open(os.path.join(src, 'diag/weka-status.log')).read(), re.M)
     if m:
-        words['host'].append(m.group(1))
+        add('host', m.group(1))
 except OSError:
     pass
 try:
     for line in open('/etc/hosts'):
         for n in line.split('#')[0].split()[1:]:
-            if len(n) >= 3 and not re.match(r'(localhost|ip6-)', n):
-                words['host'].append(n)
+            add('host', n)
 except OSError:
     pass
 
@@ -307,22 +325,59 @@ def ph(kind, orig, fmt):
         d[orig] = fmt(len(d) + 1)
     return d[orig]
 
+host_fmt = lambda n: 'host%d' % n
+for h in words['self']:          # this node is always host1, whatever order names turn up in
+    ph('host', h, host_fmt)
+
+# ------------------------------------------------------------------- IPv4 ---
+# Placeholders that contain an IPv4 (e.g. '::ffff:10.99.1.5') are wrapped in these
+# until the end of redact(), so the IPv4 rule doesn't redact them a second time.
+P0, P1 = '\ue000', '\ue001'
+
 nets = {}
-def v4(m):
-    s = m.group(0)
+def map_v4(s):
+    """Placeholder for dotted-quad s, or None if it isn't an address worth hiding."""
     try:
         ip = ipaddress.IPv4Address(s)
     except ValueError:
-        return s
-    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or s.startswith('255.') or s.startswith('0.'):
-        return s
-    net = s.rsplit('.', 1)[0]           # keep /24 grouping and the host octet
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or s.startswith(('255.', '0.')):
+        return None
+    net, last = s.rsplit('.', 1)     # keep /24 grouping and the host octet
     if net not in nets:
         nets[net] = len(nets) + 1
-    new = '10.99.%d.%s' % (nets[net], s.rsplit('.', 1)[1])
+    new = '10.99.%d.%s' % (nets[net], last)
     maps.setdefault('ipv4', {})[s] = new
-    return new
+    return P0 + new + P1
 
+# A dotted quad right after one of these words is a version, not an address
+# ('GDS release version: 1.9.1.3', 'weka CLI: 4.4.10.183', 'v4.2.10.29').
+VERSION_BEFORE = re.compile(r'(?i)\b(?:version|release|ver|rev|cli|firmware|fw|driver|v)\W{0,3}$')
+
+TABLE_HEADER = re.compile(r'[A-Z][A-Z0-9_ /().#-]*')
+def in_version_column(s, start):
+    """True if start is under a 'VERSION' column of an all-caps table header (weka local ps)."""
+    ls = s.rfind('\n', 0, start) + 1
+    col = start - ls
+    for line in reversed(s[max(0, ls - 4000):ls].splitlines()[-20:]):
+        if not TABLE_HEADER.fullmatch(line.strip()):
+            continue
+        m = re.search(r'(?<![A-Z])VERSION(?![A-Z])', line)
+        if m and abs(m.start() - col) <= 2:
+            return True
+    return False
+
+def v4(m):
+    s, start = m.group(0), m.start()
+    if VERSION_BEFORE.search(m.string[max(0, start - 30):start]) or in_version_column(m.string, start):
+        return s
+    return map_v4(s) or s
+
+V4 = r'\d{1,3}(?:\.\d{1,3}){3}'
+def v4_range(m):
+    return '%s-%s' % (map_v4(m.group(1)) or m.group(1), map_v4(m.group(2)) or m.group(2))
+
+# ------------------------------------------------------------------- IPv6 ---
 def v6(m):
     s = m.group(0)
     if s.count(':') < 2:
@@ -333,43 +388,77 @@ def v6(m):
         return s
     if ip.is_loopback or ip.is_unspecified or int(ip) == 0:
         return s
+    if ip.ipv4_mapped:               # ::ffff:a.b.c.d (RoCE v2 GIDs): same placeholder as the IPv4
+        v = map_v4(str(ip.ipv4_mapped))
+        return '::ffff:' + v if v else s
     return ph('ipv6', s, lambda n: '2001:db8::%x' % n)
+
+# perftest prints GIDs as 16 decimal bytes: 'GID: 00:00:...:255:255:192:168:01:05'
+def perftest_gid(m):
+    b = [int(x) for x in m.group(2).split(':')]
+    if any(x > 255 for x in b):
+        return m.group(0)
+    if b[:10] == [0] * 10 and b[10:12] == [255, 255]:      # RoCE v2: IPv4-mapped
+        v = map_v4('.'.join(map(str, b[12:])))
+        if not v:
+            return m.group(0)
+        v = v.strip(P0 + P1)
+        return m.group(1) + ':'.join('%02d' % x for x in b[:12] + [int(x) for x in v.split('.')])
+    if not any(b):
+        return m.group(0)
+    return m.group(1) + ph('gid', m.group(2), lambda n: 'GID-%d' % n)
+
+NOT_A_SERIAL = re.compile(r'(?i)^(?:\[?n/?a\]?|not|none|unknown|0+|to)$')
+
+def serial(m):
+    if NOT_A_SERIAL.match(m.group(2)):
+        return m.group(0)
+    return m.group(1) + ph('serial', m.group(2), lambda n: 'SERIAL-%d' % n)
 
 RULES = [
     # UUIDs (GPU/MIG UUIDs, Weka cluster GUID, filesystem UUIDs on the kernel command line)
     (re.compile(r'(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])'),
      lambda m: ph('uuid', m.group(0), lambda n: '00000000-0000-0000-0000-%012d' % n)),
-    # 'Serial Number : X', '[SN] Serial number: X'
-    (re.compile(r'(?i)(serial[ _]?(?:number|no)?\s*[:=]\s*)([^\s,;]+)'),
-     lambda m: m.group(1) + ph('serial', m.group(2), lambda n: 'SERIAL-%d' % n)),
+    # 'Serial Number : X', '[SN] Serial number: X' (but not 'N/A')
+    (re.compile(r'(?i)(serial[ _]?(?:number|no)?\s*[:=]\s*)([^\s,;]+)'), serial),
     # node_guid / sys_image_guid / port_guid values
     (re.compile(r'(?i)(guid\S*\s*[:=]?\s*)((?:0x)?[0-9a-f]{4}(?::?[0-9a-f]{4}){3})(?![\w:])'),
      lambda m: m.group(1) + ph('guid', m.group(2), lambda n: 'GUID-%d' % n)),
-    # MACs, IPoIB hardware addresses, PCIe Device Serial Numbers (xx-xx-..), perftest GIDs
+    # perftest GIDs (decimal bytes)
+    (re.compile(r'(?i)(GID:\s*)((?:\d{1,3}:){15}\d{1,3})(?![\d:])'), perftest_gid),
+    # MACs, IPoIB hardware addresses, PCIe Device Serial Numbers (xx-xx-..)
     (re.compile(r'(?i)(?<![\w:-])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?:[:-][0-9a-f]{2})*(?![\w:-])'),
      lambda m: m.group(0) if len(set(re.sub('[:-]', '', m.group(0).lower()))) == 1   # ff:ff.., 00:00..
      else ph('mac', m.group(0), lambda n: '02:00:00:00:%02x:%02x' % (n >> 8, n & 255))),
-    (re.compile(r'(?i)(?<![\w:])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:])'), v6),
-    # IPv4, but not version strings like OFED-24.10-4.1.4.0
-    (re.compile(r'(?<![\w.\-])\d{1,3}(?:\.\d{1,3}){3}(?![\w.\-])'), v4),
+    # IPv6, including IPv4-mapped '::ffff:192.168.1.5'
+    (re.compile(r'(?i)(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}(?:' + V4 + r'|[0-9a-f]{0,4})(?![\w:])(?!\.\d)'), v6),
+    # IPv4 ranges 'a.b.c.d-e.f.g.h'
+    (re.compile(r'(?<![\w.\-])(' + V4 + r')-(' + V4 + r')(?![\w\-])(?!\.\d)'), v4_range),
+    # IPv4: a trailing '.' (end of sentence) is fine; a '-' either side means a version
+    # string like MLNX_OFED_LINUX-24.10-4.1.4.0
+    (re.compile(r'(?<![\w.\-])' + V4 + r'(?![\w\-])(?!\.\d)'), v4),
 ]
 
 word_rules = []
 for kind, fmt, path_only in (('domain', lambda n: 'domain%d.example' % n, False),
-                             ('host', lambda n: 'host%d' % n, False),
+                             ('host', host_fmt, False),
                              ('user', lambda n: 'user%d' % n, True)):
-    for w in sorted(words[kind], key=len, reverse=True):
+    names = words[kind] + (words['self'] if kind == 'host' else [])
+    for w in sorted(set(names), key=len, reverse=True):
         if path_only:   # usernames only as path components ('will' is also an English word)
             rx = re.compile(r'(?<=/)' + re.escape(w) + r'(?=/|\s|$|[\'"])', re.M)
-        else:
-            rx = re.compile(r'(?i)(?<![A-Za-z0-9])' + re.escape(w) + r'(?![A-Za-z0-9])')
+        else:           # as given or lowercase (DNS), not any case: hostname 'h100' mustn't eat 'NVIDIA H100'
+            alts = '|'.join(re.escape(x) for x in sorted({w, w.lower()}))
+            rx = re.compile(r'(?<![A-Za-z0-9])(?:' + alts + r')(?![A-Za-z0-9])')
         word_rules.append((rx, (lambda k, o, f: lambda m: ph(k, o, f))(kind, w, fmt)))
 
 def redact(text):
     for rx, fn in word_rules + RULES:
         text = rx.sub(fn, text)
-    return text
+    return text.replace(P0, '').replace(P1, '')
 
+rbase = redact(base)
+dst = os.path.join(dstparent, rbase)
 skip = {'.created-dirs', 'cufile_tool.py', 'redact.py', 'redaction-map.txt', 'redact-errors.log'}
 for root, dirs, files in os.walk(src):
     rel = os.path.relpath(root, src)
@@ -379,13 +468,14 @@ for root, dirs, files in os.walk(src):
             continue
         data = open(os.path.join(root, f), 'rb').read()
         out = redact(data.decode('utf-8', 'surrogateescape')).encode('utf-8', 'surrogateescape')
-        open(os.path.join(dst, rel, f), 'wb').write(out)
+        open(os.path.join(dst, rel, redact(f)), 'wb').write(out)
 
 with open(mapfile, 'w') as fh:
     fh.write('# gdcheck redaction map: placeholder -> original. Keep this file; do not share it.\n')
     for kind, d in maps.items():
         for orig, new in d.items():
             fh.write('%-8s %-40s %s\n' % (kind, new, orig))
+print(rbase)
 PYEOF
 
 # ================================================================ checks ===
@@ -1231,37 +1321,41 @@ collect_diag() {
 # Tar up a copy of the log directory (next to it) so it's one file to copy off the
 # node. Redacted by default; the log directory itself keeps the real values.
 make_bundle() {
-    local parent base host stage tgz u args=()
+    local parent base tgz u users=() args=()
     parent=$(dirname "$LOGDIR") base=$(basename "$LOGDIR")
-    stage=$(mktemp -d) || { bundle_error "couldn't create a temporary directory"; return 1; }
+    STAGE=$(mktemp -d) || { STAGE=""; bundle_error "couldn't create a temporary directory"; return 1; }
     if [[ $REDACT -eq 1 ]]; then
-        host=$(hostname -s)
-        base=${base//$host/host1}   # same placeholder the redactor gives the first host
-        args=("host=$(hostname -f 2>/dev/null)" "host=$host" "domain=$(hostname -d 2>/dev/null)")
-        for u in "${SUDO_USER:-}" "$(logname 2>/dev/null)" \
-                 $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null); do
+        # self= is this node (always host1). hostname -f can stall on DNS, hence the timeout.
+        args=("self=$(hostname -s)" "host=$(timeout 5 hostname -f 2>/dev/null)"
+              "domain=$(timeout 5 hostname -d 2>/dev/null)")
+        users=("${SUDO_USER:-}" "$(logname 2>/dev/null)")
+        mapfile -t -O "${#users[@]}" users < <(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null)
+        for u in "${TESTDIRS[@]}"; do   # owner of the directory the GDS test ran in
+            users+=("$(stat -c %U "$(dirname "$u")" 2>/dev/null)")
+        done
+        for u in "${users[@]}"; do
             [[ -n $u && $u != root ]] && args+=("user=$u")
         done
-        for u in "${TESTDIRS[@]}"; do   # owner of the directory the GDS test ran in
-            args+=("user=$(stat -c %U "$(dirname "$u")" 2>/dev/null)")
-        done
-        # Never fall back to an unredacted bundle: no redaction, no bundle.
-        if ! python3 "$REDACT_PY" "$LOGDIR" "$stage/$base" "$LOGDIR/redaction-map.txt" "${args[@]}" 2>"$LOGDIR/redact-errors.log"; then
-            rm -rf "$stage"
+        # Never fall back to an unredacted bundle: no redaction, no bundle. -I so Python
+        # doesn't import modules from the log dir, which may be writable by others.
+        # The redactor prints the (redacted) directory name it wrote under $STAGE.
+        if ! base=$(python3 -I "$REDACT_PY" "$LOGDIR" "$STAGE" "$LOGDIR/redaction-map.txt" "$base" "${args[@]}" \
+                    2>"$LOGDIR/redact-errors.log") || [[ -z $base || ! -d $STAGE/$base ]]; then
+            rm -rf "$STAGE"; STAGE=""
             bundle_error "redaction failed (see $LOGDIR/redact-errors.log)" \
                 "Fix that, or re-run with --no-redact to bundle the logs unredacted"
             return 1
         fi
     else
-        if ! cp -a "$LOGDIR" "$stage/$base"; then
-            rm -rf "$stage"
+        if ! cp -a "$LOGDIR" "$STAGE/$base"; then
+            rm -rf "$STAGE"; STAGE=""
             bundle_error "couldn't copy $LOGDIR"
             return 1
         fi
-        rm -f "$stage/$base"/{.created-dirs,cufile_tool.py,redact.py,redaction-map.txt,redact-errors.log}
+        rm -f "$STAGE/$base"/{.created-dirs,cufile_tool.py,redact.py,redaction-map.txt,redact-errors.log}
     fi
     tgz="$parent/$base.tgz"
-    if tar czf "$tgz" -C "$stage" "$base" 2>/dev/null; then
+    if tar czf "$tgz" -C "$STAGE" "$base" 2>/dev/null; then
         printf '  %sTo get help, send this file: %s%s\n' "$C_B" "$tgz" "$C_0"
         if [[ $REDACT -eq 1 ]]; then
             echo "  (Redacted: hostnames, usernames in paths, IPs, MACs/GUIDs, serials and UUIDs are"
@@ -1271,11 +1365,11 @@ make_bundle() {
         fi
     else
         rm -f "$tgz"
-        rm -rf "$stage"
+        rm -rf "$STAGE"; STAGE=""
         bundle_error "tar couldn't write $tgz"
         return 1
     fi
-    rm -rf "$stage"
+    rm -rf "$STAGE"; STAGE=""
 }
 
 bundle_error() { # bundle_error WHY [HINT]
