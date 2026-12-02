@@ -37,10 +37,14 @@ good() { printf '  %s✔%s %s\n' "$G" "$N" "$*"; }
 bad()  { printf '  %s✘%s %s\n' "$R" "$N" "$*"; }
 note() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
 
+# The command needed to decompress module $1 ("" if it isn't compressed)
+decomp_tool() { case $1 in *.zst) echo zstd ;; *.xz) echo xz ;; *.gz) echo gzip ;; esac; }
 # Run "CMD... <file>" on a module, decompressed to a temporary file first if compressed
 ko_plain() {
-    local ko=$1 tmp rc=0
+    local ko=$1 tmp rc=0 t
     shift
+    t=$(decomp_tool "$ko")
+    [[ -z $t ]] || command -v "$t" >/dev/null || return 1
     case $ko in
         *.zst|*.xz|*.gz)
             tmp=$(mktemp) || return 1
@@ -56,7 +60,17 @@ ko_plain() {
 }
 # CRC a module expects for $SYM from the modules it uses
 _expects() { modprobe --dump-modversions "$1" 2>/dev/null | awk -v s="$SYM" '$2 == s {print tolower($1); exit}'; }
-expects() { ko_plain "$1" _expects; }
+# kmod reads compressed modules itself when built with that compression's support
+expects() { local c; c=$(_expects "$1"); [[ -n $c ]] && { echo "$c"; return 0; }; ko_plain "$1" _expects; }
+# Whether module $1 can be read here (kmod reads it directly, or it decompresses); records
+# a missing decompressor in MISSING_TOOLS (call it outside $(...))
+readable() {
+    local t
+    modprobe --dump-modversions "$1" 2>/dev/null | grep -q . && return 0
+    t=$(decomp_tool "$1")
+    if [[ -n $t ]] && ! command -v "$t" >/dev/null; then MISSING_TOOLS[$t]=1; return 1; fi
+    ko_plain "$1" true
+}
 # CRC a module exports for $SYM: __crc_SYM points into __kcrctab (kernel >= 5.19) or is an
 # absolute symbol whose value is the CRC (older kernels)
 _exports() {
@@ -72,6 +86,7 @@ exports() { ko_plain "$1" _exports; }
 symvers_crc() { awk -v s="$SYM" '$2 == s {print tolower($1); exit}' "$1" 2>/dev/null; }
 mtime() { stat -c %y "$1" 2>/dev/null | cut -d. -f1; }
 
+declare -A MISSING_TOOLS=()
 for c in modinfo modprobe readelf od; do
     command -v "$c" >/dev/null || { echo "needs $c (binutils/kmod)" >&2; exit 2; }
 done
@@ -89,9 +104,12 @@ if [[ -z $PK ]]; then
     bad "No nvidia_peermem module for $KVER (is the NVIDIA driver installed for this kernel?)"
     exit 1
 fi
-PCRC=$(expects "$PK")
+PCRC=$(expects "$PK") PREAD=1
+[[ -z $PCRC ]] && ! readable "$PK" && PREAD=0
 say "nvidia_peermem: $PK ($(mtime "$PK"))"
-say "  expects $SYM ${PCRC:-(none: built without the OFED peer-memory API)}"
+if [[ -n $PCRC ]]; then say "  expects $SYM $PCRC"
+elif [[ $PREAD -eq 1 ]]; then say "  expects no $SYM: built without the OFED peer-memory API"
+else say "  expects $SYM: COULDN'T READ the module's symbol versions"; fi
 while IFS= read -r f; do
     [[ $f == "$PK" ]] && continue
     say "  other copy: $f ($(mtime "$f")), expects $(expects "$f" || true)"
@@ -102,8 +120,14 @@ IB=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1)
 ICRC="" OFED_IB=0
 [[ $IB == */updates/* || $IB == */extra/* ]] && OFED_IB=1
 say "ib_core: ${IB:-not found}$([[ $OFED_IB -eq 1 ]] && echo " (OFED)" || echo " (inbox)")"
-[[ -n $IB ]] && ICRC=$(exports "$IB" || true)
-say "  exports $SYM ${ICRC:-(not found)}"
+IREAD=1
+if [[ -n $IB ]]; then
+    ICRC=$(exports "$IB") || ICRC=""
+    [[ -z $ICRC ]] && ! readable "$IB" && IREAD=0
+fi
+if [[ -n $ICRC ]]; then say "  exports $SYM $ICRC"
+elif [[ $IREAD -eq 1 ]]; then say "  doesn't export $SYM"
+else say "  exports $SYM: COULDN'T READ the module"; fi
 LOADED_OK=1
 if [[ $KVER == "$(uname -r)" && -r /sys/module/ib_core/srcversion ]]; then
     lsrc=$(cat /sys/module/ib_core/srcversion) dsrc=$(modinfo -k "$KVER" -F srcversion ib_core 2>/dev/null | head -1)
@@ -177,7 +201,17 @@ echo "${B}Verdict${N}"
 NV=$(dkms status nvidia -k "$KVER" 2>/dev/null | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
 REBUILD="sudo dkms install --force nvidia/${NV:-<version>} -k $KVER && sudo modprobe nvidia_peermem"
 ACTION=""
-if [[ $OFED_IB -eq 0 ]]; then
+DISAGREE=0
+grep -q "disagrees about version of symbol $SYM" <<<"${km:-}" && DISAGREE=1
+if [[ ${#MISSING_TOOLS[@]} -gt 0 || $PREAD -eq 0 || ($OFED_IB -eq 1 && $IREAD -eq 0) ]]; then
+    bad "Couldn't read the compressed kernel modules, so there's no verdict"
+    if [[ ${#MISSING_TOOLS[@]} -gt 0 ]]; then
+        say "Missing: ${!MISSING_TOOLS[*]}. Install it (sudo apt install ${!MISSING_TOOLS[*]}) and re-run"
+    fi
+elif [[ $DISAGREE -eq 1 && ( -z $PCRC || -z $ICRC ) && $LOADED_OK -eq 1 ]]; then
+    bad "The kernel says nvidia_peermem 'disagrees about version of symbol $SYM', so both modules have it, but this tool read: expects '${PCRC:-none}', exports '${ICRC:-none}'"
+    say "So reading the module files went wrong here: no verdict. Please report the output of: readelf -sW <decompressed ib_core.ko> | grep $SYM"
+elif [[ $OFED_IB -eq 0 ]]; then
     bad "The ib_core for $KVER is the inbox one: OFED's kernel modules aren't installed for this kernel"
     say "Fix: install/build OFED's kernel part for $KVER (install-deps.sh does), then reboot"
 elif [[ $LOADED_OK -eq 0 || $INITRD_BAD -eq 1 ]]; then

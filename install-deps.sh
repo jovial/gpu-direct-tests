@@ -412,7 +412,11 @@ peermem_stale() {
     ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     [[ -n $ko && -r $ko ]] || return 1
     mv=$(ko_modversions "$ko" || true)
-    [[ -n $mv ]] || return 1          # can't read its symbol versions: don't guess
+    if [[ -z $mv ]]; then             # can't read its symbol versions: don't guess
+        [[ $ko == *.zst ]] && ! command -v zstd >/dev/null \
+            && warn "Can't read $ko to check nvidia_peermem against OFED: zstd isn't installed (this run installs it; re-run afterwards)"
+        return 1
+    fi
     crc=$(awk '$2 == "ib_register_peer_memory_client" {print tolower($1); exit}' <<<"$mv")
     if [[ -z $crc ]]; then
         PEERMEM_STALE_WHY="was built without OFED's peer-memory API (before OFED was installed)"
@@ -806,7 +810,8 @@ fi
 
 # ---- 1. base packages
 BASE_PKGS=(ca-certificates curl gnupg wget git build-essential dkms "linux-headers-$KVER"
-           autoconf automake libtool pkg-config pciutils iproute2 python3 numactl mokutil kmod)
+           autoconf automake libtool pkg-config pciutils iproute2 python3 numactl mokutil kmod
+           zstd xz-utils binutils)   # (the last three: reading compressed kernel modules' symbol versions)
 mapfile -t BASE_MISSING < <(missing_pkgs "${BASE_PKGS[@]}")
 if [[ ${#BASE_MISSING[@]} -gt 0 ]]; then
     plan "apt install ${BASE_MISSING[*]}" do_base
