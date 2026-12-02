@@ -73,6 +73,18 @@ LOGDIR=$(cd "$LOGDIR" && pwd)
 REPORT=$LOGDIR/esxi-gdcheck-report.txt
 : >"$REPORT"
 
+# Temporary files (outside the log dir: they hold VM names) and the bundle's staging dir,
+# removed however the script ends. INT/TERM go through exit so the EXIT trap runs.
+STAGE="" VMS_RAW="" NAMES=""
+cleanup() {
+    [ -n "$STAGE" ] && rm -rf "$STAGE"
+    [ -n "$VMS_RAW" ] && rm -f "$VMS_RAW"
+    [ -n "$NAMES" ] && rm -f "$NAMES"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 N_PASS=0 N_FAIL=0 N_WARN=0
 out() { printf '%s\n' "$*"; printf '%s\n' "$*" >>"$REPORT"; }
 record() { # record STATUS MSG [HINT]
@@ -232,7 +244,6 @@ section "VMs"
 # are collected (outside the log dir) for the redactor.
 VMS_RAW=$(mktemp 2>/dev/null || echo "/tmp/esxi-gdcheck-vms.$$")
 NAMES=$(mktemp 2>/dev/null || echo "/tmp/esxi-gdcheck-names.$$")
-trap 'rm -f "$VMS_RAW" "$NAMES"' EXIT
 vim-cmd vmsvc/getallvms >"$VMS_RAW" 2>&1
 # vmid|name|datastore|path.vmx: name = up to the first " [", path = up to the first ".vmx"
 awk 'NR > 1 && $1 ~ /^[0-9]+$/ {
@@ -340,8 +351,6 @@ bundle_error() {
 parent=$(dirname "$LOGDIR"); base=$(basename "$LOGDIR")
 STAGE=$(mktemp -d 2>/dev/null || { d=/tmp/esxi-gdcheck.$$; mkdir -m 700 "$d" && echo "$d"; }) \
     || bundle_error "couldn't create a temporary directory"
-trap 'rm -rf "$STAGE" "$VMS_RAW" "$NAMES"' EXIT
-trap 'exit 130' INT TERM
 if [ $REDACT -eq 1 ]; then
     for g in "$GDCHECK" "$SELF_DIR/gdcheck.sh" "$SELF_DIR/../gdcheck.sh"; do
         [ -n "$g" ] && [ -r "$g" ] && { GDCHECK=$g; break; }
