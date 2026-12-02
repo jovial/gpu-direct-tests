@@ -161,11 +161,33 @@ while IFS= read -r f; do
     say "  other copy: $f ($(mtime "$f")), expects $(expects "$f" || true)"
 done < <(find /lib/modules/"$KVER" -name 'nvidia-peermem.ko*' 2>/dev/null)
 
-# ---- ib_core
-IB=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1)
-ICRC="" OFED_IB=0
-[[ $IB == */updates/* || $IB == */extra/* ]] && OFED_IB=1
-say "ib_core: ${IB:-not found}$([[ $OFED_IB -eq 1 ]] && echo " (OFED)" || echo " (inbox)")"
+# ---- ib_core, and the module that actually exports $SYM (ib_core in most OFED builds)
+IBC=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1)
+OFED_IB=0
+[[ $IBC == */updates/* || $IBC == */extra/* ]] && OFED_IB=1
+say "ib_core: ${IBC:-not found}$([[ $OFED_IB -eq 1 ]] && echo " (OFED)" || echo " (inbox)")"
+EXPMOD="" EXPWHERE=""
+if [[ $KVER == "$(uname -r)" ]]; then     # the kernel's own answer, if the exporter is loaded
+    EXPMOD=$(awk -v s="$SYM" '$3 == s && $4 ~ /^\[/ {gsub(/[][]/, "", $4); print $4; exit}' /proc/kallsyms 2>/dev/null)
+    [[ -n $EXPMOD ]] && EXPWHERE="per /proc/kallsyms"
+fi
+if [[ -z $EXPMOD ]]; then                 # else the module OFED's build recorded for it
+    for f in /usr/src/ofa_kernel/"$ARCH"/"$KVER"/Module.symvers /usr/src/ofa_kernel/"$KVER"/Module.symvers \
+             /usr/src/ofa_kernel/default/Module.symvers; do
+        m=$(awk -v s="$SYM" '$2 == s {print $3; exit}' "$f" 2>/dev/null)
+        [[ -n $m ]] && { EXPMOD=${m##*/}; EXPWHERE="per $f"; break; }
+    done
+fi
+EXPMOD=${EXPMOD:-ib_core}
+[[ -n $EXPWHERE ]] || EXPWHERE="assumed: not loaded, and no OFED Module.symvers names it"
+IB=$IBC
+if [[ $EXPMOD != ib_core ]]; then
+    IB=$(modinfo -k "$KVER" -F filename "$EXPMOD" 2>/dev/null | head -1)
+    note "$SYM is exported by $EXPMOD, not ib_core ($EXPWHERE): checking ${IB:-$EXPMOD (not found)}"
+else
+    say "  $SYM is exported by ib_core ($EXPWHERE)"
+fi
+ICRC=""
 IREAD=1
 if [[ -n $IB ]]; then
     ICRC=$(exports "$IB") || ICRC=""
@@ -175,34 +197,35 @@ if [[ -n $ICRC ]]; then say "  exports $SYM $ICRC"
 elif [[ $IREAD -eq 1 ]]; then say "  doesn't export $SYM"
 else say "  exports $SYM: COULDN'T READ the module"; fi
 LOADED_OK=1
-if [[ $KVER == "$(uname -r)" && -r /sys/module/ib_core/srcversion ]]; then
-    lsrc=$(cat /sys/module/ib_core/srcversion) dsrc=$(modinfo -k "$KVER" -F srcversion ib_core 2>/dev/null | head -1)
+if [[ $KVER == "$(uname -r)" && -r /sys/module/$EXPMOD/srcversion ]]; then
+    lsrc=$(cat "/sys/module/$EXPMOD/srcversion") dsrc=$(modinfo -k "$KVER" -F srcversion "$EXPMOD" 2>/dev/null | head -1)
     if [[ $lsrc == "$dsrc" ]]; then
-        say "  loaded ib_core is this file (srcversion $lsrc)"
+        say "  loaded $EXPMOD is this file (srcversion $lsrc)"
     else
         LOADED_OK=0
-        say "  loaded ib_core is NOT this file (srcversion loaded $lsrc, file $dsrc)"
+        say "  loaded $EXPMOD is NOT this file (srcversion loaded $lsrc, file $dsrc)"
     fi
 fi
 
 # ---- the initramfs copy (loads before the root filesystem's, if it's there)
 INITRD=/boot/initrd.img-$KVER INITRD_BAD=0
 if [[ -r $INITRD ]] && command -v lsinitramfs >/dev/null && command -v unmkinitramfs >/dev/null; then
-    ird=$(timeout 120 lsinitramfs "$INITRD" 2>/dev/null | grep -E '/ib_core\.ko' | head -1)
+    EXPPAT=${EXPMOD//_/[-_]}
+    ird=$(timeout 120 lsinitramfs "$INITRD" 2>/dev/null | grep -E "/${EXPPAT}\.ko" | head -1)
     if [[ -z $ird ]]; then
-        say "initramfs $INITRD: no ib_core (loaded from the root filesystem at boot)"
+        say "initramfs $INITRD: no $EXPMOD (loaded from the root filesystem at boot)"
     else
         tmpd=$(mktemp -d)
         if timeout 300 unmkinitramfs "$INITRD" "$tmpd" >/dev/null 2>&1; then
-            ic=$(find "$tmpd" -name 'ib_core.ko*' | head -1)
+            ic=$(find "$tmpd" -regextype posix-extended -regex ".*/${EXPPAT}\.ko.*" | head -1)
             isrc=$(modinfo -F srcversion "$ic" 2>/dev/null)
-            dsrc=$(modinfo -k "$KVER" -F srcversion ib_core 2>/dev/null | head -1)
+            dsrc=$(modinfo -k "$KVER" -F srcversion "$EXPMOD" 2>/dev/null | head -1)
             say "initramfs $INITRD has ${ird} (srcversion $isrc, exports $SYM $(exports "$ic" || echo '?'))"
             if [[ -n $isrc && $isrc != "$dsrc" ]]; then
                 INITRD_BAD=1
-                say "  which is NOT the installed ib_core ($dsrc): it loads first at boot"
+                say "  which is NOT the installed $EXPMOD ($dsrc): it loads first at boot"
             else
-                say "  same as the installed ib_core"
+                say "  same as the installed $EXPMOD"
             fi
         else
             say "initramfs $INITRD lists $ird, but unmkinitramfs failed, so it can't be compared"
@@ -220,19 +243,32 @@ for d in /usr/src/ofa_kernel/"$ARCH"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/sr
     [[ -z $USED ]] && { USED=$d/Module.symvers; m="*"; }
     say "  $m $(printf '%-10s' "$(symvers_crc "$d/Module.symvers" || true)") $d/Module.symvers $( [[ -r $d/Module.symvers ]] && echo "($(mtime "$d/Module.symvers"))" || echo "(missing)")"
 done
-[[ -L /usr/src/ofa_kernel/default ]] && say "    (/usr/src/ofa_kernel/default -> $(readlink /usr/src/ofa_kernel/default))"
+[[ -L /usr/src/ofa_kernel/default ]] && say "    (/usr/src/ofa_kernel/default -> $(readlink /usr/src/ofa_kernel/default), which resolves to $(readlink -f /usr/src/ofa_kernel/default))"
 UCRC=""
 [[ -n $USED ]] && UCRC=$(symvers_crc "$USED")
-# Other copies (e.g. from the OFED DKMS build tree), which may match the installed ib_core
-GOOD_SV=""
-mapfile -t OTHERS < <(find /var/lib/dkms/mlnx-ofed-kernel /usr/src/ofa_kernel /usr/src -maxdepth 6 -name Module.symvers 2>/dev/null \
-    | grep -E 'ofa_kernel|mlnx-ofed-kernel' | sort -u)
+# Every Module.symvers on the system that has $SYM: the one with nvidia_peermem's version is
+# what its build actually used; one with the installed exporter's version is what it should use
+GOOD_SV="" BUILT_FROM=()
+say "Every Module.symvers with $SYM (= marks a match):"
+mapfile -t OTHERS < <(find /usr/src /var/lib/dkms /lib/modules -maxdepth 8 -name Module.symvers \
+    -exec grep -lw -- "$SYM" {} + 2>/dev/null | sort -u)
 for f in "${OTHERS[@]}"; do
-    [[ $f -ef $USED ]] && continue
     c=$(symvers_crc "$f" || true)
     [[ -n $c ]] || continue
-    say "    other: $(printf '%-10s' "$c") $f ($(mtime "$f"))"
-    [[ -z $GOOD_SV && -n $ICRC && $c == "$ICRC" ]] && GOOD_SV=$f
+    m=""
+    if [[ -n $PCRC && $c == "$PCRC" ]]; then m+=" =nvidia_peermem's"; BUILT_FROM+=("$f"); fi
+    if [[ -n $ICRC && $c == "$ICRC" ]]; then m+=" =installed $EXPMOD's"; [[ -z $GOOD_SV ]] && GOOD_SV=$f; fi
+    say "  $(printf '%-10s' "$c") $f ($(mtime "$f"))$m"
+done
+[[ ${#OTHERS[@]} -eq 0 ]] && say "  (none found)"
+
+# What the NVIDIA DKMS build says it used
+NV=$(dkms status nvidia -k "$KVER" 2>/dev/null | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
+for f in /var/lib/dkms/nvidia/"${NV:-*}"/build/make.log /var/lib/dkms/nvidia/"${NV:-*}"/"$KVER"/*/log/make.log; do
+    [[ -r $f ]] || continue
+    say "NVIDIA DKMS build log $f ($(mtime "$f")), lines about OFED:"
+    grep -iE 'ofa_kernel|mlnx|KBUILD_EXTRA_SYMBOLS|Module\.symvers|peer_memory' "$f" | head -8 | sed 's/^/    /'
+    grep -qiE 'ofa_kernel|mlnx' "$f" || say "    (none: the build log doesn't mention OFED)"
 done
 
 # ---- kernel messages
@@ -244,7 +280,6 @@ fi
 # ---- verdict
 echo
 echo "${B}Verdict${N}"
-NV=$(dkms status nvidia -k "$KVER" 2>/dev/null | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
 REBUILD="sudo dkms install --force nvidia/${NV:-<version>} -k $KVER && sudo modprobe nvidia_peermem"
 ACTION=""
 DISAGREE=0
@@ -256,49 +291,58 @@ if [[ ${#MISSING_TOOLS[@]} -gt 0 || $PREAD -eq 0 || ($OFED_IB -eq 1 && $IREAD -e
     fi
 elif [[ $DISAGREE -eq 1 && ( -z $PCRC || -z $ICRC ) && $LOADED_OK -eq 1 ]]; then
     bad "The kernel says nvidia_peermem 'disagrees about version of symbol $SYM', so both modules have it, but this tool read: expects '${PCRC:-none}', exports '${ICRC:-none}'"
-    say "So reading the module files went wrong here: no verdict. Please report the output of: readelf -sW <decompressed ib_core.ko> | grep $SYM"
+    say "So reading the module files went wrong here: no verdict. Please report the output of: readelf -sW <decompressed $EXPMOD.ko> | grep $SYM"
 elif [[ $OFED_IB -eq 0 ]]; then
     bad "The ib_core for $KVER is the inbox one: OFED's kernel modules aren't installed for this kernel"
     say "Fix: install/build OFED's kernel part for $KVER (install-deps.sh does), then reboot"
 elif [[ $LOADED_OK -eq 0 || $INITRD_BAD -eq 1 ]]; then
-    [[ $LOADED_OK -eq 0 ]] && bad "The loaded ib_core isn't the installed OFED one"
-    [[ $INITRD_BAD -eq 1 ]] && bad "The initramfs has a different ib_core from the installed one, so it's the one that loads at boot"
+    [[ $LOADED_OK -eq 0 ]] && bad "The loaded $EXPMOD isn't the installed OFED one"
+    [[ $INITRD_BAD -eq 1 ]] && bad "The initramfs has a different $EXPMOD from the installed one, so it's the one that loads at boot"
     if [[ $INITRD_BAD -eq 1 || $INITRD -ot $IB ]]; then
-        say "Fix: sudo update-initramfs -u -k $KVER, then reboot (the initramfs predates the installed ib_core)"
+        say "Fix: sudo update-initramfs -u -k $KVER, then reboot (the initramfs predates the installed $EXPMOD)"
     else
         say "Fix: reboot"
     fi
 elif [[ -z $ICRC ]]; then
-    bad "The installed OFED ib_core doesn't export $SYM: this OFED has no peer-memory support. Use DMA-BUF, or an OFED with peer memory"
+    bad "The installed $EXPMOD doesn't export $SYM: this OFED has no peer-memory support. Use DMA-BUF, or an OFED with peer memory"
 elif [[ -z $PCRC ]]; then
     bad "nvidia_peermem was built without OFED's peer-memory API (built before OFED was installed)"
     if [[ $UCRC == "$ICRC" ]]; then say "Fix (the build will find OFED's symbols now): $REBUILD"; ACTION=rebuild
-    else say "And $USED doesn't match the installed ib_core either: see below"; fi
+    else say "And $USED doesn't match the installed $EXPMOD either: see the Module.symvers list above"; fi
 elif [[ $PCRC == "$ICRC" ]]; then
-    good "nvidia_peermem matches the installed OFED ib_core ($PCRC)"
+    good "nvidia_peermem matches the installed OFED $EXPMOD ($PCRC)"
     say "So $SYM isn't why it fails. Try: sudo modprobe nvidia_peermem; sudo dmesg | tail"
-elif [[ -n $UCRC && $UCRC == "$ICRC" ]]; then
-    bad "nvidia_peermem expects $PCRC, but the installed OFED ib_core exports $ICRC"
-    say "$USED (what a rebuild uses) has $ICRC, so a rebuild should fix it: $REBUILD"
-    if [[ $PK -ot $USED ]]; then
-        say "(nvidia_peermem was built before that Module.symvers changed: consistent with OFED being updated since)"
-    else
-        note "But nvidia_peermem was built after $USED last changed, so its last build didn't use it."
-        say "  Check the NVIDIA DKMS make.log (/var/lib/dkms/nvidia/${NV:-*}/build/make.log) for the OFED path it used"
-    fi
+elif [[ -n $UCRC && $UCRC == "$ICRC" && $PK -ot $USED ]]; then
+    bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
+    say "$USED (what a rebuild uses) has $ICRC and changed after nvidia_peermem was built (OFED updated since), so a rebuild should fix it: $REBUILD"
     ACTION=rebuild
 else
-    bad "nvidia_peermem expects $PCRC and the installed OFED ib_core exports $ICRC, but the Module.symvers the NVIDIA build uses (${USED:-none found}) has ${UCRC:-no $SYM}"
-    say "So every rebuild reproduces the mismatch: that Module.symvers isn't from the installed OFED."
-    if [[ -n $GOOD_SV ]]; then
-        say "$GOOD_SV matches the installed ib_core ($ICRC). Fix:"
-        say "  sudo cp -a ${USED:-/usr/src/ofa_kernel/$ARCH/$KVER/Module.symvers} ${USED:-/usr/src/ofa_kernel/$ARCH/$KVER/Module.symvers}.orig"
-        say "  sudo cp $GOOD_SV ${USED:-/usr/src/ofa_kernel/$ARCH/$KVER/Module.symvers}"
+    # Which Module.symvers the build really reads: one with nvidia_peermem's version, if any
+    TARGET=$USED
+    if [[ ${#BUILT_FROM[@]} -eq 1 ]]; then TARGET=${BUILT_FROM[0]}
+    elif [[ ${#BUILT_FROM[@]} -gt 1 ]]; then TARGET=""; fi
+    bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
+    if [[ ${#BUILT_FROM[@]} -gt 0 ]]; then
+        say "nvidia_peermem's version is the one in: ${BUILT_FROM[*]}"
+        [[ -n $USED && $UCRC != "$PCRC" ]] && say "(not $USED, where this tool expected the build to look: see the build log lines above)"
+    else
+        say "The Module.symvers the NVIDIA build should use (${USED:-none found}) has ${UCRC:-no $SYM}, and no Module.symvers on this system has $PCRC"
+    fi
+    if [[ -n $USED && $UCRC == "$ICRC" ]]; then
+        say "$USED does match the installed $EXPMOD, but nvidia_peermem was built after it last changed, so the build doesn't read it."
+    fi
+    say "So every rebuild reproduces the mismatch: the build reads OFED symbols that aren't from the installed OFED."
+    if [[ -n $GOOD_SV && -n $TARGET ]]; then
+        say "$GOOD_SV matches the installed $EXPMOD ($ICRC). Fix:"
+        say "  sudo cp -a $TARGET $TARGET.orig"
+        say "  sudo cp $GOOD_SV $TARGET"
         say "  $REBUILD"
         say "(or reinstall mlnx-ofed-kernel-dkms, which should regenerate /usr/src/ofa_kernel)"
         ACTION=copy
+    elif [[ -n $GOOD_SV ]]; then
+        say "$GOOD_SV matches the installed $EXPMOD ($ICRC), but several files have nvidia_peermem's version, so it's unclear which the build reads: see the build log lines above"
     else
-        say "No Module.symvers on this system matches it. Fix: reinstall OFED's kernel part (apt install --reinstall mlnx-ofed-kernel-dkms), then $REBUILD"
+        say "No Module.symvers on this system matches the installed $EXPMOD. Fix: reinstall OFED's kernel part (apt install --reinstall mlnx-ofed-kernel-dkms), then $REBUILD"
     fi
 fi
 
@@ -312,7 +356,7 @@ if [[ $YES -eq 0 ]]; then
 fi
 set -e
 if [[ $ACTION == copy ]]; then
-    dst=${USED:-/usr/src/ofa_kernel/$ARCH/$KVER/Module.symvers}
+    dst=$TARGET
     mkdir -p "$(dirname "$dst")"
     if [[ -e $dst ]]; then
         bk=$dst.orig-$(date +%Y%m%d%H%M%S)
