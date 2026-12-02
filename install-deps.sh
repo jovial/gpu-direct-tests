@@ -260,6 +260,99 @@ ofed_diagnose() {
     fi
 }
 
+# Run "CMD... <file>" on a module file, decompressed to a temporary file first if it's a
+# .ko.zst/.xz/.gz: kmod may be built without zstd/xz support (the kernel decompresses modules
+# at load time), and binutils can't read compressed modules at all.
+ko_plain() {
+    local ko=$1 tmp rc=0
+    shift
+    case $ko in
+        *.zst|*.xz|*.gz)
+            tmp=$(mktemp) || return 1
+            case $ko in
+                *.zst) zstd -qdc "$ko" ;;
+                *.xz)  xz -dc "$ko" ;;
+                *.gz)  gzip -dc "$ko" ;;
+            esac >"$tmp" 2>/dev/null && "$@" "$tmp" || rc=1
+            rm -f "$tmp"
+            return $rc ;;
+        *) "$@" "$ko" ;;
+    esac
+}
+# The symbol versions (CRCs) a module expects from the modules it uses: "0x<crc>\t<symbol>"
+ko_modversions() {
+    local out
+    out=$(modprobe --dump-modversions "$1" 2>/dev/null || true)
+    [[ -n $out ]] || out=$(ko_plain "$1" modprobe --dump-modversions 2>/dev/null || true)
+    [[ -n $out ]] && printf '%s\n' "$out"
+}
+# The CRC a module exports for SYMBOL (what the kernel compares an importer's against at load
+# time), as 0x%08x: the __crc_SYMBOL ELF symbol points into the __kcrctab* section holding it.
+# Older kernels (< 5.19) instead made __crc_SYMBOL an absolute symbol whose value is the CRC.
+ko_export_crc() { ko_plain "$1" _elf_export_crc "$2" 2>/dev/null || true; }
+_elf_export_crc() {
+    local sym=$1 f=$2 val ndx off
+    command -v readelf >/dev/null && command -v od >/dev/null || return 1
+    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}') || return 1
+    [[ -n $val && -n $ndx ]] || return 1
+    if [[ $ndx == ABS ]]; then
+        printf '0x%08x\n' $(( 0x$val & 0xffffffff ))
+        return 0
+    fi
+    off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
+    [[ -n $off ]] || return 1
+    printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
+}
+
+# Kernel messages since a point (timestamps, so a full ring buffer doesn't matter)
+kmsg_mark() { dmesg 2>/dev/null | tail -1 | sed -nE 's/^\[ *([0-9]+\.[0-9]+)\].*/\1/p' || true; }
+kmsg_since() {
+    dmesg 2>/dev/null | awk -v m="${1:-0}" 'match($0, /^\[ *[0-9]+\.[0-9]+\]/) {
+        if (substr($0, 2, RLENGTH - 2) + 0 > m + 0) print }' || true
+}
+
+# Try loading nvidia_peermem (root only). 0 = it loads (left loaded, unless this is a dry run,
+# which unloads it again so the plan changes nothing), 1 = it fails, with PEERMEM_LOAD_ERR set
+# to modprobe's error and what the kernel logged, 2 = can't tell (not root).
+PEERMEM_LOAD_ERR=""
+peermem_loads() {
+    local mark out
+    [[ -d /sys/module/nvidia_peermem ]] && return 0
+    [[ $EUID -eq 0 ]] || return 2
+    mark=$(kmsg_mark)
+    if out=$(modprobe nvidia_peermem 2>&1); then
+        # rmmod, not modprobe -r: that could unload nvidia too
+        [[ $DRY_RUN -eq 1 ]] && { rmmod nvidia_peermem 2>/dev/null || true; }
+        return 0
+    fi
+    PEERMEM_LOAD_ERR="$(tail -1 <<<"$out")"
+    out=$(kmsg_since "$mark" | grep 'nvidia_peermem:' | sed -E 's/^\[[^]]*\] *//' | head -3 | paste -sd';' || true)
+    [[ -n $out ]] && PEERMEM_LOAD_ERR+=" (kernel: $out)"
+    return 1
+}
+
+# Whether a DKMS rebuild of the driver should fix nvidia_peermem not loading. Tries loading it
+# first (the kernel's verdict beats any static check), then peermem_stale. Sets PEERMEM_STALE_WHY.
+peermem_needs_rebuild() {
+    local r=0
+    peermem_loads || r=$?
+    if [[ $r -eq 0 ]]; then
+        [[ $DRY_RUN -eq 1 ]] && have "nvidia_peermem loads (trial load, unloaded again: dry run)" \
+            || have "nvidia_peermem loads (loaded it now)"
+        return 1
+    fi
+    peermem_stale && return 0
+    [[ $PEERMEM_SYMVERS_BAD -eq 1 ]] && return 1     # warned about after this: a rebuild won't help
+    if [[ $r -eq 1 ]]; then
+        if grep -qiE 'Invalid argument|Unknown symbol|disagrees|Exec format' <<<"$PEERMEM_LOAD_ERR"; then
+            PEERMEM_STALE_WHY="fails to load: $PEERMEM_LOAD_ERR"
+            return 0
+        fi
+        warn "nvidia_peermem fails to load: $PEERMEM_LOAD_ERR. That isn't a build mismatch, so a rebuild won't fix it"
+    fi
+    return 1
+}
+
 # Returns 0, with PEERMEM_STALE_WHY set, if rebuilding the nvidia DKMS module would fix
 # nvidia_peermem for $KVER: its symbol version (CRC) for ib_register_peer_memory_client differs
 # from the one in the OFED Module.symvers a rebuild would use (it was built before OFED, or
@@ -268,32 +361,49 @@ ofed_diagnose() {
 # kernel still rejects it: then that Module.symvers isn't the loaded OFED's, and a rebuild won't help.
 # Call ofed_diagnose first: the kernel's verdict is only used when OFED's ib_core is the loaded one.
 peermem_stale() {
-    local ko mv crc sv="" d disagree=0
-    PEERMEM_STALE_WHY="" PEERMEM_SYMVERS=""
+    local ko mv crc sv="" svcrc="" icrc="" d disagree=0
+    PEERMEM_STALE_WHY="" PEERMEM_SYMVERS_DETAIL=""
     PEERMEM_SYMVERS_BAD=0
     ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     [[ -n $ko && -r $ko ]] || return 1
-    mv=$(modprobe --dump-modversions "$ko" 2>/dev/null || true)
+    mv=$(ko_modversions "$ko" || true)
     [[ -n $mv ]] || return 1          # can't read its symbol versions: don't guess
     crc=$(awk '$2 == "ib_register_peer_memory_client" {print tolower($1); exit}' <<<"$mv")
     if [[ -z $crc ]]; then
         PEERMEM_STALE_WHY="was built without OFED's peer-memory API (before OFED was installed)"
         return 0
     fi
-    # The kernel's verdict on the most recent load attempt, if OFED's ib_core is what's loaded
+    # The Module.symvers NVIDIA's nvidia-peermem build takes OFED's symbols from: the first
+    # of these directories that exists (OFA_CANDIDATES in its nvidia-peermem.Kbuild)
+    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default \
+             /var/lib/dkms/mlnx-ofed-kernel; do
+        if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && sv=$d/Module.symvers; break; fi
+    done
+    [[ -n $sv ]] && svcrc=$(awk '$2 == "ib_register_peer_memory_client" {print tolower($1); exit}' "$sv")
+    # Best evidence: the CRC the installed OFED ib_core.ko exports, which is what the kernel checks
+    # (when OFED's ib_core is loaded, or not loaded yet: ofed_diagnose says it's the one on disk)
+    [[ ${OFED_DIAG:-} == @(ok|notloaded) ]] && icrc=$(ko_export_crc "$(ib_core_file)" ib_register_peer_memory_client)
+    if [[ -n $icrc ]]; then
+        [[ $crc == "$icrc" ]] && return 1          # matches: this symbol isn't why it fails
+        if [[ -n $sv && $svcrc == "$icrc" ]]; then
+            PEERMEM_STALE_WHY="expects ib_register_peer_memory_client version $crc, but the installed OFED ib_core exports $icrc (and $sv, which a rebuild uses, has $icrc)"
+            return 0
+        fi
+        PEERMEM_SYMVERS_BAD=1
+        PEERMEM_SYMVERS_DETAIL="the installed OFED ib_core exports ib_register_peer_memory_client version $icrc, nvidia_peermem expects $crc, and ${sv:+$sv (what a rebuild uses) has ${svcrc:-no such symbol}}${sv:-there is no OFED Module.symvers for a rebuild to use}"
+        return 1
+    fi
+    # Otherwise, the kernel's verdict on the most recent load attempt, if OFED's ib_core is loaded
     if [[ ${OFED_DIAG:-} == ok ]] && dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2 \
             | grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client'; then
         disagree=1
     fi
-    # The Module.symvers NVIDIA's nvidia-peermem build takes OFED's symbols from: the first
-    # of these directories that exists (as in its Kbuild)
-    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
-        if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && sv=$d/Module.symvers; break; fi
-    done
-    PEERMEM_SYMVERS=$sv
     if [[ -n $sv ]]; then
         if awk -v c="$crc" '$2 == "ib_register_peer_memory_client" && tolower($1) == c {m = 1} END {exit !m}' "$sv"; then
-            [[ $disagree -eq 1 ]] && PEERMEM_SYMVERS_BAD=1
+            if [[ $disagree -eq 1 ]]; then
+                PEERMEM_SYMVERS_BAD=1
+                PEERMEM_SYMVERS_DETAIL="nvidia_peermem matches $sv, but the loaded OFED ib_core rejects it ('disagrees about version of symbol' in dmesg)"
+            fi
             return 1
         fi
         PEERMEM_STALE_WHY="was built against a different OFED (its ib_register_peer_memory_client symbol version $crc isn't the one in $sv)"
@@ -728,7 +838,7 @@ if dkms status nvidia 2>/dev/null | grep -q "$KVER" || [[ $DRV_KO == */updates/d
 fi
 mapfile -t PREBUILT < <(installed_matching 'linux-modules-nvidia-*')
 PEERMEM_OK=0
-PEERMEM_SYMVERS_BAD=0 PEERMEM_SYMVERS="" PEERMEM_STALE_WHY=""
+PEERMEM_SYMVERS_BAD=0 PEERMEM_STALE_WHY="" PEERMEM_SYMVERS_DETAIL=""
 [[ -d /sys/module/nvidia_peermem ]] && PEERMEM_OK=1
 OFED_ANY=$(( OFED_PRESENT || OFED_PLANNED ))
 
@@ -875,16 +985,16 @@ if [[ -n $DRV_DKMS && $OFED_PLANNED -eq 1 ]]; then
 elif [[ -r /proc/driver/nvidia-fs/stats && $OFED_PRESENT -eq 1 ]] && grep -qi 'PeerDirect Supported: *False' /proc/driver/nvidia-fs/stats; then
     FORCE_DKMS=1
     info_rebuild="nvidia-fs was built without PeerDirect (built before OFED)"
-elif [[ -n $DRV_DKMS && $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem && ${OFED_DIAG:-} == @(ok|notloaded) ]] && peermem_stale; then
+elif [[ -n $DRV_DKMS && $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem && ${OFED_DIAG:-} == @(ok|notloaded) ]] && peermem_needs_rebuild; then
     # (missing: do_ofed_kmods already rebuilds the driver; stale/initramfs: the fix is a reboot/initramfs)
     FORCE_DKMS=1
-    warn "nvidia_peermem $PEERMEM_STALE_WHY, so 'modprobe nvidia_peermem' fails with 'Invalid argument'"
+    warn "nvidia_peermem $PEERMEM_STALE_WHY: the NVIDIA DKMS modules need rebuilding against OFED"
     info_rebuild="nvidia_peermem doesn't match OFED's ib_core"
 else
     info_rebuild="requested with --rebuild-dkms"
 fi
 if [[ $FORCE_DKMS -eq 0 && ${PEERMEM_SYMVERS_BAD:-0} -eq 1 ]]; then
-    warn "nvidia_peermem matches OFED's $PEERMEM_SYMVERS but the loaded OFED ib_core rejects it ('disagrees about version of symbol' in dmesg): that Module.symvers isn't from the installed OFED, so a rebuild won't help. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
+    warn "nvidia_peermem won't load and a rebuild won't fix it: $PEERMEM_SYMVERS_DETAIL. The OFED Module.symvers the NVIDIA build uses isn't from the installed OFED. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
 fi
 [[ $FORCE_DKMS -eq 1 ]] && plan "Rebuild nvidia + nvidia-fs DKMS modules for $KVER against OFED ($info_rebuild)" do_dkms_rebuild
 
@@ -1328,7 +1438,7 @@ for m in nvidia "${MODS[@]}"; do
         elif [[ $m == nvidia_peermem && $PEERMEM_SYMVERS_BAD -eq 1 ]]; then
             # A DKMS rebuild doesn't need a reboot for nvidia_peermem (the loaded nvidia module is the
             # same version), so failing like this means the build used the wrong OFED symbols.
-            warn "nvidia_peermem did not load ($msg): it matches $PEERMEM_SYMVERS, but the loaded OFED ib_core disagrees, so that Module.symvers isn't from the installed OFED. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
+            warn "nvidia_peermem did not load ($msg): $PEERMEM_SYMVERS_DETAIL. The OFED Module.symvers the NVIDIA build uses isn't from the installed OFED. Reinstall mlnx-ofed-kernel-dkms (it rewrites /usr/src/ofa_kernel), then re-run with --rebuild-dkms"
         elif [[ $m == nvidia_peermem && $NEED_REBOOT -eq 0 ]]; then
             warn "nvidia_peermem did not load ($msg)"
         else
