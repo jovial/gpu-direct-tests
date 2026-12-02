@@ -256,22 +256,28 @@ for f in "${OTHERS[@]}"; do
     c=$(symvers_crc "$f" || true)
     [[ -n $c ]] || continue
     m=""
-    if [[ -n $PCRC && $c == "$PCRC" ]]; then m+=" =nvidia_peermem's"; BUILT_FROM+=("$f"); fi
-    if [[ -n $ICRC && $c == "$ICRC" ]]; then m+=" =installed $EXPMOD's"; [[ -z $GOOD_SV ]] && GOOD_SV=$f; fi
+    # (for --fix, only this kernel's files count: another kernel's may share the version by chance)
+    ours=0; [[ $f == */"$KVER"/* || ( -n $USED && $f -ef $USED ) ]] && ours=1
+    if [[ -n $PCRC && $c == "$PCRC" ]]; then m+=" =nvidia_peermem's"; [[ $ours -eq 1 ]] && BUILT_FROM+=("$f"); fi
+    if [[ -n $ICRC && $c == "$ICRC" ]]; then
+        m+=" =installed $EXPMOD's"
+        if [[ $ours -eq 1 ]] && { [[ -z $GOOD_SV ]] || [[ -n $USED && $f -ef $USED ]]; }; then GOOD_SV=$f; fi
+    fi
     say "  $(printf '%-10s' "$c") $f ($(mtime "$f"))$m"
 done
 [[ ${#OTHERS[@]} -eq 0 ]] && say "  (none found)"
 
-NV=$(dkms status nvidia -k "$KVER" 2>/dev/null | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
+NV=$(dkms status nvidia -k "$KVER" 2>/dev/null | grep -E ': installed' | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
 # When DKMS compiled the installed nvidia-peermem: the identical copy in the DKMS tree ("dkms
 # install" copies from there; the installed file's own date is only that of the last install)
 DKB=""
 for f in /var/lib/dkms/nvidia/*/"$KVER"/*/module/nvidia-peermem.ko*; do
     [[ -f $f ]] && cmp -s "$f" "$PK" && { DKB=$f; break; }     # the build the installed one is a copy of
 done
+if [[ -n $DKB ]]; then NV=${DKB#/var/lib/dkms/nvidia/}; NV=${NV%%/*}; fi   # rebuild that version
 SV_FOR_TIME=""
 for d in /usr/src/ofa_kernel/"$ARCH"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
-    [[ -r $d/Module.symvers ]] && { SV_FOR_TIME=$d/Module.symvers; break; }
+    if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && SV_FOR_TIME=$d/Module.symvers; break; fi
 done
 STALE_BUILD=0
 if [[ -n $DKB ]]; then
@@ -341,7 +347,7 @@ elif [[ $STALE_BUILD -eq 1 && $PCRC != "$ICRC" ]]; then
 elif [[ $PCRC == "$ICRC" ]]; then
     good "nvidia_peermem matches the installed OFED $EXPMOD ($PCRC)"
     say "So $SYM isn't why it fails. Try: sudo modprobe nvidia_peermem; sudo dmesg | tail"
-elif [[ -n $UCRC && $UCRC == "$ICRC" && $PK -ot $USED ]]; then
+elif [[ -n $UCRC && $UCRC == "$ICRC" && ${DKB:-$PK} -ot $USED ]]; then
     bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
     say "$USED (what a rebuild uses) has $ICRC and changed after nvidia_peermem was built (OFED updated since), so a rebuild should fix it: $REBUILD"
     ACTION=rebuild

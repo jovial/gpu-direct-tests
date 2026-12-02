@@ -474,7 +474,7 @@ peermem_build_predates_ofed() {
         done
     fi
     for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
-        if [[ -r $d/Module.symvers ]]; then sv=$d/Module.symvers; break; fi
+        if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && sv=$d/Module.symvers; break; fi   # (as NVIDIA's Kbuild)
     done
     PEERMEM_DKMS_BUILT=${b:+$(file_mtime "$b")} PEERMEM_OFED_SV=${sv:+$(file_mtime "$sv")}
     PEERMEM_DKMS_BUILT=${PEERMEM_DKMS_BUILT:-unknown (no identical copy in the DKMS tree)}
@@ -495,12 +495,13 @@ peermem_needs_rebuild() {
         warn "modprobe loads nvidia_peermem from $ko, not the DKMS-built $dk, so rebuilding won't change what loads. Remove the package that owns it (dpkg -S $ko), then depmod -a $KVER"
         return 1
     fi
-    # A build from before OFED can't know its symbols, whatever was reinstalled since
-    if peermem_build_predates_ofed; then
-        PEERMEM_STALE_WHY="was last compiled by DKMS on $PEERMEM_DKMS_BUILT, before OFED's kernel modules ($PEERMEM_OFED_SV): reinstalling it (dkms install --force) since didn't recompile it"
-        return 0
-    fi
     if peermem_stale; then
+        # A build from before OFED can't know its symbols, whatever was reinstalled since: rebuild,
+        # even if an earlier run recorded a "rebuild" (those only reinstalled it)
+        if peermem_build_predates_ofed; then
+            PEERMEM_STALE_WHY+=". It was last compiled by DKMS on $PEERMEM_DKMS_BUILT, before OFED's kernel modules ($PEERMEM_OFED_SV): 'dkms install --force' since only reinstalled that build"
+            return 0
+        fi
         peermem_rebuilt_already && return 1
         return 0
     fi
@@ -508,6 +509,10 @@ peermem_needs_rebuild() {
     if [[ $r -eq 1 ]]; then
         if grep -qiE 'Invalid argument|Unknown symbol|disagrees|Exec format' <<<"$PEERMEM_LOAD_ERR"; then
             PEERMEM_STALE_WHY="fails to load: $PEERMEM_LOAD_ERR"
+            if peermem_build_predates_ofed; then
+                PEERMEM_STALE_WHY+=". It was last compiled by DKMS on $PEERMEM_DKMS_BUILT, before OFED's kernel modules ($PEERMEM_OFED_SV)"
+                return 0
+            fi
             peermem_rebuilt_already && return 1
             return 0
         fi
@@ -924,7 +929,7 @@ do_uninstall() {
                 [[ -n $mv ]] || continue
                 info "dkms build --force + install --force $mod/$mv -k $k"
                 dkms_rebuild "$mod/$mv" "$k" || warn "DKMS rebuild of $mod/$mv for $k failed"
-            done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
+            done < <(dkms_versions "$mod" "$k")
         done
     done
     [[ $grub -eq 1 ]] && update-grub
@@ -1529,6 +1534,15 @@ EOF
 
 # Recompile a DKMS module for a kernel and install it. "dkms install --force" alone only
 # reinstalls the module DKMS built before (e.g. before OFED was installed): it doesn't compile.
+# Versions of DKMS module $1 to rebuild for kernel $2: those installed for it, else every
+# registered one (e.g. a new kernel it isn't built for yet)
+dkms_versions() {
+    local v
+    v=$(dkms status "$1" -k "$2" 2>/dev/null | grep -E ': installed' | sed -nE "s|^$1/([^,:]+)[,:].*|\1|p" | sort -u || true)
+    [[ -n $v ]] || v=$(dkms status "$1" 2>/dev/null | sed -nE "s|^$1/([^,:]+)[,:].*|\1|p" | sort -u || true)
+    [[ -n $v ]] && printf '%s\n' "$v"
+    return 0
+}
 dkms_rebuild() { dkms build --force "$1" -k "$2" && dkms install --force "$1" -k "$2"; }
 do_dkms_rebuild() {
     local mod mv n=0 built=0
@@ -1542,7 +1556,7 @@ do_dkms_rebuild() {
                 warn "DKMS rebuild of $mod/$mv failed"
             fi
             n=$((n + 1))
-        done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
+        done < <(dkms_versions "$mod" "$KVER")
     done
     [[ $n -gt 0 ]] && record "DKMS_REBUILT $KVER"
     # Which nvidia-peermem build this produced, so a later run can tell that this exact build
