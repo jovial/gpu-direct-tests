@@ -184,6 +184,7 @@ GDSIO=""
 GDSCHECK=""
 CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
 RW_STATS_ORIG=""
+COMPAT_JSON="" COMPAT_ORIG=""
 PERF_PID=""
 STAGE=""         # temporary directory make_bundle builds the .tgz in
 
@@ -287,11 +288,12 @@ if cmd == 'show':
     print("weka_rdma_write_support=%s" % b(get(cfg, 'fs', 'weka', 'rdma_write_support')))
     print("logging_level=%s" % b(get(cfg, 'logging', 'level')))
     print("gds_rdma_write_support=%s" % b(get(cfg, 'properties', 'gds_rdma_write_support')))
-elif cmd == 'strict':
-    # Copy with compat (POSIX bounce-buffer) fallback disabled so that a broken
-    # GDS path fails loudly instead of silently running at CPU speed.
+elif cmd in ('strict', 'compat'):
+    # strict: compat (POSIX bounce-buffer) fallback disabled, so that a broken GDS path
+    # fails loudly instead of silently running at CPU speed. compat: fallback allowed,
+    # to measure what applications get when GDS doesn't work.
     out, logdir = sys.argv[3], sys.argv[4]
-    cfg.setdefault('properties', {})['allow_compat_mode'] = False
+    cfg.setdefault('properties', {})['allow_compat_mode'] = (cmd == 'compat')
     cfg.setdefault('logging', {})
     cfg['logging']['dir'] = logdir
     cfg['logging']['level'] = 'INFO'
@@ -822,7 +824,7 @@ check_gdr() {
                 kmsg=$(kmsg_since "$mark" | grep 'nvidia_peermem:')
                 printf '%s\n' "--- dmesg from this load attempt:" "$kmsg" >>"$LOGDIR/peermem-trial-load.log"
                 if grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client' <<<"$kmsg"; then
-                    hint="It was built against a different ib_core than the loaded OFED one (symbol version mismatch). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms install --force nvidia/$(modinfo -F version nvidia 2>/dev/null) -k $(uname -r); then modprobe nvidia_peermem. (If OFED was upgraded since boot, reboot first: the old ib_core may still be loaded)"
+                    hint="It was built against a different ib_core than the loaded OFED one (symbol version mismatch). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms install --force nvidia/$(modinfo -F version nvidia 2>/dev/null) -k $(uname -r); then modprobe nvidia_peermem. (If OFED was upgraded since boot, reboot first: the old ib_core may still be loaded.) If a rebuild doesn't change this, the build isn't using the installed OFED's symbols or a different ib_core is loaded: see $LOGDIR/diag/peermem-build.log"
                 elif grep -q 'disagrees about version of symbol' <<<"$kmsg"; then
                     hint="It doesn't match a loaded module ($(sed -n 's/.*disagrees about version of symbol \([^ ]*\).*/\1/p' <<<"$kmsg" | head -1)): rebuild the NVIDIA driver DKMS modules for $(uname -r), or reboot if the driver was updated since boot"
                 elif grep -q 'Unknown symbol ib_' <<<"$kmsg"; then
@@ -1221,6 +1223,14 @@ nvfs_count() { # nvfs_count Reads|Writes
 }
 
 gdsio_tp() { grep -oE 'Throughput: [0-9.]+ [A-Za-z/]+' "$1" | tail -1 | cut -d' ' -f2-; }
+# tp_ratio "A" "B" -> A/B to 1 decimal place, for gdsio throughputs like "3.2 GiB/sec"
+tp_ratio() {
+    awk -v a="$1" -v b="$2" 'function gib(s,  n, u) {
+            n = s + 0; u = s; sub(/^[0-9.]+ */, "", u)
+            if (u ~ /^K/) n /= 1048576; else if (u ~ /^M/) n /= 1024; else if (u ~ /^T/) n *= 1024
+            return n }
+        BEGIN { x = gib(a); y = gib(b); if (x > 0 && y > 0) printf "%.1f\n", x / y }'
+}
 
 check_gds_functional() {
     section "GDS functional test"
@@ -1234,6 +1244,12 @@ check_gds_functional() {
     fi
     export CUFILE_ENV_PATH_JSON="$LOGDIR/cufile-strict.json"
     info "Using $CUFILE_ENV_PATH_JSON (allow_compat_mode=false, so any fallback to CPU I/O is an error)"
+    # A copy with compat mode on, for measuring what applications get if GDS fails here.
+    # Its cuFile log goes in a subdirectory: compat-mode messages there are expected.
+    COMPAT_JSON="" COMPAT_ORIG=$(python3 "$CUFILE_PY" show "$CUFILE_JSON" 2>/dev/null | sed -n 's/^allow_compat_mode=//p')
+    if mkdir -p "$LOGDIR/compat-run" && python3 "$CUFILE_PY" compat "$CUFILE_JSON" "$LOGDIR/cufile-compat.json" "$LOGDIR/compat-run" >/dev/null 2>&1; then
+        COMPAT_JSON="$LOGDIR/cufile-compat.json"
+    fi
 
     local ctl=/sys/module/nvidia_fs/parameters/rw_stats_enabled
     if [[ -w $ctl ]]; then
@@ -1269,7 +1285,7 @@ check_gds_functional() {
 
 # gds_functional_one DIR LOG_SUFFIX -> 0 if all GDS I/O passed in DIR
 gds_functional_one() {
-    local dir=$1 sfx=$2 where="" r0 w0 r1 w1 rc tp ok=1
+    local dir=$1 sfx=$2 where="" r0 w0 r1 w1 rc tp ok=1 gw="" gr="" op g c rt
     local base=(-d "$GPU_ID" -x 0)
     [[ ${#TESTDIRS[@]} -gt 1 ]] && where=" [$(findmnt -n -o TARGET -T "$dir")]"
     [[ -n $where ]] && detail "Testing in $dir"
@@ -1291,6 +1307,7 @@ gds_functional_one() {
     tp=$(gdsio_tp "$LOGDIR/gdsio-write$sfx.log")
     if [[ $rc -eq 0 && -n $tp ]]; then
         pass "GDS write: $tp ($GDSIO_THREADS threads x $GDSIO_SIZE, io $GDSIO_IO)$where"
+        gw=$tp
     else
         ok=0
         fail "GDS write throughput test failed (rc=$rc)$where" "See $LOGDIR/gdsio-write$sfx.log"
@@ -1300,17 +1317,58 @@ gds_functional_one() {
     tp=$(gdsio_tp "$LOGDIR/gdsio-read$sfx.log")
     if [[ $rc -eq 0 && -n $tp ]]; then
         pass "GDS read:  $tp$where"
+        gr=$tp
     else
         ok=0
         fail "GDS read throughput test failed (rc=$rc)$where" "See $LOGDIR/gdsio-read$sfx.log"
     fi
-    # 3. CPU bounce-buffer baseline for comparison
-    run "gdsio-read-cpu$sfx" 600 "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
-    tp=$(gdsio_tp "$LOGDIR/gdsio-read-cpu$sfx.log")
-    [[ -n $tp ]] && info "Baseline read via CPU bounce buffer (-x 2): $tp$where"
-
-    r1=$(nvfs_count Reads)
+    r1=$(nvfs_count Reads)       # before the non-GDS runs below
     w1=$(nvfs_count Writes)
+
+    # 3. CPU bounce-buffer baseline (-x 2: POSIX I/O into host memory + cudaMemcpy, no cuFile):
+    # the speed GDS should beat. Write first, so the read has files even if GDS writes failed.
+    local cw="" cr="" mw="" mr="" x
+    run "gdsio-write-cpu$sfx" 600 "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 1
+    cw=$(gdsio_tp "$LOGDIR/gdsio-write-cpu$sfx.log")
+    run "gdsio-read-cpu$sfx" 600 "$GDSIO" -D "$dir" -d "$GPU_ID" -x 2 -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
+    cr=$(gdsio_tp "$LOGDIR/gdsio-read-cpu$sfx.log")
+    if [[ -n $cw || -n $cr ]]; then
+        info "CPU bounce-buffer baseline (gdsio -x 2): write ${cw:-failed}, read ${cr:-failed}$where"
+    else
+        warn "CPU bounce-buffer baseline failed too$where" "Plain I/O to this Weka directory from the GPU's host buffers doesn't work either. See $LOGDIR/gdsio-*-cpu$sfx.log"
+    fi
+    # GDS vs baseline
+    for x in "write|$gw|$cw" "read|$gr|$cr"; do
+        IFS='|' read -r op g c <<<"$x"
+        [[ -n $g && -n $c ]] || continue
+        rt=$(tp_ratio "$g" "$c")
+        [[ -n $rt ]] || continue
+        if awk -v r="$rt" 'BEGIN { exit !(r < 0.9) }'; then
+            warn "GDS $op is slower than the CPU bounce-buffer path (${rt}x: $g vs $c)$where" \
+                "GDS should be at least as fast. Check GPU<->NIC PCIe distance (nvidia-smi topo -m), that cufile.json's rdma_dev_addr_list uses the NIC closest to GPU$GPU_ID, and try a larger --io-size/--threads"
+        else
+            info "GDS $op is ${rt}x the CPU bounce-buffer path ($g vs $c)$where"
+        fi
+    done
+
+    # 4. If GDS failed: the same I/O with allow_compat_mode=true, i.e. what cuFile applications
+    # get on this node now (assuming cufile.json allows the fallback)
+    if [[ ( -z $gw || -z $gr ) && -n $COMPAT_JSON ]]; then
+        CUFILE_ENV_PATH_JSON=$COMPAT_JSON run "gdsio-write-compat$sfx" 600 "$GDSIO" -D "$dir" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 1
+        mw=$(gdsio_tp "$LOGDIR/gdsio-write-compat$sfx.log")
+        CUFILE_ENV_PATH_JSON=$COMPAT_JSON run "gdsio-read-compat$sfx" 600 "$GDSIO" -D "$dir" "${base[@]}" -w "$GDSIO_THREADS" -s "$GDSIO_SIZE" -i "$GDSIO_IO" -I 0
+        mr=$(gdsio_tp "$LOGDIR/gdsio-read-compat$sfx.log")
+        local now="This is what cuFile applications get on this node now"
+        [[ $COMPAT_ORIG == false ]] && now="This node's cufile.json has allow_compat_mode=false, so applications get errors instead"
+        if [[ -n $mw || -n $mr ]]; then
+            info "cuFile with compat mode on (GDS falling back to CPU I/O): write ${mw:-failed}, read ${mr:-failed}$where" \
+                "$now. Logs: $LOGDIR/gdsio-*-compat$sfx.log, $LOGDIR/compat-run/"
+        else
+            warn "cuFile I/O fails even with compat mode on$where" \
+                "So applications using cuFile fail here rather than falling back to CPU I/O. See $LOGDIR/gdsio-*-compat$sfx.log and $LOGDIR/compat-run/"
+        fi
+    fi
+
     if [[ -n $r0 && -n $r1 ]]; then
         if ((r1 > r0 || w1 > w0)); then
             pass "nvidia-fs counters moved (reads +$((r1 - r0)), writes +$((w1 - w0))): I/O took the GDS kernel path$where"
@@ -1369,6 +1427,77 @@ summary() {
 
 # Extra diagnostics that the checks don't save themselves, so the log bundle has
 # everything needed to diagnose a failure from another machine.
+# Module-file helpers for peermem_build_diag. Compressed modules are decompressed first:
+# kmod may lack zstd/xz support and binutils can't read them at all.
+ko_plain() {
+    local ko=$1 tmp rc=0
+    shift
+    case $ko in
+        *.zst|*.xz|*.gz)
+            tmp=$(mktemp) || return 1
+            case $ko in
+                *.zst) zstd -qdc "$ko" ;;
+                *.xz)  xz -dc "$ko" ;;
+                *.gz)  gzip -dc "$ko" ;;
+            esac >"$tmp" 2>/dev/null && "$@" "$tmp" || rc=1
+            rm -f "$tmp"
+            return $rc ;;
+        *) "$@" "$ko" ;;
+    esac
+}
+# CRC module $2 exports for symbol $1 (its __crc_ ELF symbol points into __kcrctab*;
+# before kernel 5.19 it was an absolute symbol whose value is the CRC)
+_elf_export_crc() {
+    local sym=$1 f=$2 val ndx off
+    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}') || return 1
+    [[ -n $val && -n $ndx ]] || return 1
+    [[ $ndx == ABS ]] && { printf '0x%08x\n' $(( 0x$val & 0xffffffff )); return 0; }
+    off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
+    [[ -n $off ]] || return 1
+    printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
+}
+# Why nvidia_peermem won't load after a rebuild: which module file modprobe picks, the
+# ib_register_peer_memory_client version each copy expects, what ib_core exports (on disk and
+# loaded), and the OFED Module.symvers / packages / DKMS build log the NVIDIA build used
+peermem_build_diag() {
+    local k sym=ib_register_peer_memory_client f d ibc
+    k=$(uname -r)
+    echo "== modprobe resolves nvidia_peermem to: $(modinfo -F filename nvidia_peermem 2>&1)"
+    echo "== every nvidia-peermem module for $k (mtime, ${sym} version it expects):"
+    while IFS= read -r f; do
+        printf '%s  %s  expects %s\n' "$(stat -c %y "$f" | cut -d. -f1)" "$f" \
+            "$( { modprobe --dump-modversions "$f" 2>/dev/null || ko_plain "$f" modprobe --dump-modversions 2>/dev/null; } | awk -v s="$sym" '$2 == s {print $1; f=1} END {if (!f) print "(none: built without OFED)"}')"
+    done < <(find /lib/modules/"$k" -name 'nvidia-peermem.ko*' 2>/dev/null)
+    ibc=$(modinfo -F filename ib_core 2>/dev/null)
+    echo "== ib_core on disk: $ibc"
+    echo "   exports $sym version: $(ko_plain "$ibc" _elf_export_crc "$sym" 2>/dev/null || echo '(not found)')"
+    echo "   srcversion on disk: $(modinfo -F srcversion ib_core 2>/dev/null)  loaded: $(cat /sys/module/ib_core/srcversion 2>/dev/null || echo '(not loaded)')"
+    echo "   (if these differ, the loaded ib_core is an older copy, e.g. from the initramfs: update-initramfs -u and reboot)"
+    echo "== other ib_core modules for $k:"
+    find /lib/modules/"$k" -name 'ib_core.ko*' 2>/dev/null
+    echo "== initramfs RDMA modules:"
+    lsinitramfs /boot/initrd.img-"$k" 2>/dev/null | grep -E '/(ib_core|mlx5_core|mlx_compat)\.ko' || echo "(none, or lsinitramfs unavailable)"
+    echo "== OFED Module.symvers ($sym), in the order NVIDIA's build looks:"
+    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$k" /usr/src/ofa_kernel/"$k" /usr/src/ofa_kernel/default /var/lib/dkms/mlnx-ofed-kernel; do
+        [[ -e $d ]] || { echo "$d: absent"; continue; }
+        echo "$d: $(grep -sw "$sym" "$d/Module.symvers" | cut -f1 || true) $(stat -c '%y' "$d/Module.symvers" 2>/dev/null | cut -d. -f1)"
+    done
+    ls -la /usr/src/ofa_kernel /usr/src/ofa_kernel/"$(uname -m)" 2>/dev/null
+    echo "== packages:"
+    dpkg -l 2>/dev/null | awk '$1 ~ /^.i/ && $2 ~ /^(mlnx-ofed-kernel|doca-ofed|nvidia-dkms|nvidia-kernel|linux-modules-nvidia|nvidia-driver|nvidia-fs|mlnx-nvidia-peermem)/ {print $1, $2, $3}'
+    rpm -qa 2>/dev/null | grep -E '^(mlnx-ofed-kernel|kmod-mlnx|nvidia-driver|kmod-nvidia)' || true
+    echo "== dkms status:"
+    dkms status 2>&1
+    echo "== NVIDIA DKMS build log lines about peermem/OFED:"
+    for f in /var/lib/dkms/nvidia/*/build/make.log /var/lib/dkms/nvidia/*/"$k"/*/log/make.log; do
+        [[ -r $f ]] || continue
+        echo "-- $f ($(stat -c %y "$f" | cut -d. -f1))"
+        grep -iE 'peermem|ofa_kernel|KBUILD_EXTRA_SYMBOLS|Module\.symvers' "$f" | head -20
+    done
+    echo "== kernel messages from nvidia_peermem:"
+    dmesg 2>/dev/null | grep -E 'nvidia_peermem' | tail -5
+}
+
 collect_diag() {
     local d=diag m
     mkdir -p "$LOGDIR/$d"
@@ -1382,6 +1511,7 @@ collect_diag() {
     for m in nvidia nvidia_peermem nvidia_fs ib_core mlx5_core; do
         run $d/modinfo-$m 30 modinfo $m
     done
+    peermem_build_diag >"$LOGDIR/$d/peermem-build.log" 2>&1
     run $d/nvidia-smi-q 60 nvidia-smi -q
     run $d/nvidia-smi-topo 60 nvidia-smi topo -m
     run $d/lspci-tree 30 lspci -tvnn

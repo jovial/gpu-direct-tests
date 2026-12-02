@@ -244,15 +244,18 @@ ofed_diagnose() {
     elif [[ -z $loaded ]]; then
         OFED_DIAG=notloaded
     elif [[ $loaded != "$on" ]]; then
+        # The loaded ib_core isn't the installed OFED one: the inbox one, or an older OFED build
+        local which="the inbox one" ird=""
+        grep -qs ' ib_register_peer_memory_client' /proc/kallsyms && which="an older OFED build (not the installed one)"
         initrd=/boot/initrd.img-$KVER
-        if [[ -r $initrd ]] && command -v lsinitramfs >/dev/null 2>&1 \
-            && lsinitramfs "$initrd" 2>/dev/null | grep -qE 'kernel/drivers/infiniband/core/ib_core\.ko' \
-            && ! lsinitramfs "$initrd" 2>/dev/null | grep -qE 'updates/dkms/ib_core\.ko'; then
+        [[ -r $initrd ]] && command -v lsinitramfs >/dev/null 2>&1 \
+            && ird=$(lsinitramfs "$initrd" 2>/dev/null | grep -E '/ib_core\.ko' | head -1 || true)
+        if [[ -n $ird ]]; then
             OFED_DIAG=initramfs
-            OFED_DIAG_MSG="The loaded ib_core is the inbox one, loaded early from the initramfs ($initrd has the inbox ib_core/mlx5, not OFED's). Fix: update-initramfs -u -k $KVER, then reboot"
+            OFED_DIAG_MSG="The loaded ib_core is $which (srcversion $loaded; installed $f has $on), and the initramfs has its own copy ($ird), which loads first at boot. Fix: update-initramfs -u -k $KVER, then reboot"
         else
             OFED_DIAG=stale
-            OFED_DIAG_MSG="The loaded ib_core is the inbox one, still loaded from before OFED was installed (on disk: $f). Fix: reboot. (/etc/init.d/openibd restart also reloads the RDMA stack, but takes every mlx5 interface down: that drops the Weka client and any ssh session over those NICs)"
+            OFED_DIAG_MSG="The loaded ib_core is $which (srcversion $loaded; installed $f has $on), still loaded from before OFED was installed/updated. Fix: reboot. (/etc/init.d/openibd restart also reloads the RDMA stack, but takes every mlx5 interface down: that drops the Weka client and any ssh session over those NICs)"
         fi
     elif ! grep -q ' ib_register_peer_memory_client' /proc/kallsyms 2>/dev/null; then
         OFED_DIAG=nosym
@@ -333,19 +336,40 @@ peermem_loads() {
 
 # Whether a DKMS rebuild of the driver should fix nvidia_peermem not loading. Tries loading it
 # first (the kernel's verdict beats any static check), then peermem_stale. Sets PEERMEM_STALE_WHY.
+# True (and warns) if the nvidia_peermem that fails is the very build this script's last DKMS
+# rebuild for $KVER produced: another rebuild would do the same
+peermem_rebuilt_already() {
+    local pk f=$STATE_DIR/peermem-built-$KVER
+    [[ $FORCE_DKMS -eq 0 && -r $f ]] || return 1
+    pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
+    [[ -n $pk && -r $pk && $(sha256sum "$pk" | cut -c1-64) == "$(cat "$f")" ]] || return 1
+    warn "nvidia_peermem $PEERMEM_STALE_WHY, although this script already rebuilt the NVIDIA DKMS modules for $KVER, so another rebuild won't help.${PEERMEM_SYMVERS_DETAIL:+ $PEERMEM_SYMVERS_DETAIL.} Check that the loaded ib_core is the installed OFED one (reboot after OFED installs/updates) and that /usr/src/ofa_kernel is from the installed OFED (reinstall mlnx-ofed-kernel-dkms). gdcheck's bundle has the details in diag/peermem-build.log. (--rebuild-dkms forces a rebuild anyway)"
+    return 0
+}
 peermem_needs_rebuild() {
-    local r=0
+    local r=0 ko dk
     peermem_loads || r=$?
     if [[ $r -eq 0 ]]; then
         [[ $DRY_RUN -eq 1 ]] && have "nvidia_peermem loads (trial load, unloaded again: dry run)" \
             || have "nvidia_peermem loads (loaded it now)"
         return 1
     fi
-    peermem_stale && return 0
+    # A rebuild only replaces the DKMS copy (updates/dkms): is that the one modprobe loads?
+    ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
+    dk=$(find "/lib/modules/$KVER/updates/dkms" -name 'nvidia-peermem.ko*' 2>/dev/null | head -1 || true)
+    if [[ -n $dk && -n $ko && $ko != "$dk" ]]; then
+        warn "modprobe loads nvidia_peermem from $ko, not the DKMS-built $dk, so rebuilding won't change what loads. Remove the package that owns it (dpkg -S $ko), then depmod -a $KVER"
+        return 1
+    fi
+    if peermem_stale; then
+        peermem_rebuilt_already && return 1
+        return 0
+    fi
     [[ $PEERMEM_SYMVERS_BAD -eq 1 ]] && return 1     # warned about after this: a rebuild won't help
     if [[ $r -eq 1 ]]; then
         if grep -qiE 'Invalid argument|Unknown symbol|disagrees|Exec format' <<<"$PEERMEM_LOAD_ERR"; then
             PEERMEM_STALE_WHY="fails to load: $PEERMEM_LOAD_ERR"
+            peermem_rebuilt_already && return 1
             return 0
         fi
         warn "nvidia_peermem fails to load: $PEERMEM_LOAD_ERR. That isn't a build mismatch, so a rebuild won't fix it"
@@ -390,7 +414,9 @@ peermem_stale() {
             return 0
         fi
         PEERMEM_SYMVERS_BAD=1
-        PEERMEM_SYMVERS_DETAIL="the installed OFED ib_core exports ib_register_peer_memory_client version $icrc, nvidia_peermem expects $crc, and ${sv:+$sv (what a rebuild uses) has ${svcrc:-no such symbol}}${sv:-there is no OFED Module.symvers for a rebuild to use}"
+        PEERMEM_SYMVERS_DETAIL="the installed OFED ib_core exports ib_register_peer_memory_client version $icrc, nvidia_peermem expects $crc, and "
+        if [[ -n $sv ]]; then PEERMEM_SYMVERS_DETAIL+="$sv (what a rebuild uses) has ${svcrc:-no such symbol}"
+        else PEERMEM_SYMVERS_DETAIL+="there is no OFED Module.symvers for a rebuild to use"; fi
         return 1
     fi
     # Otherwise, the kernel's verdict on the most recent load attempt, if OFED's ib_core is loaded
@@ -740,6 +766,7 @@ do_uninstall() {
 
     local ts; ts=$(date +%Y%m%d%H%M%S)
     mv "$STATE" "$STATE.undone-$ts"
+    rm -f "$STATE_DIR"/peermem-built-*
     [[ -d $BACKUP_DIR ]] && mv "$BACKUP_DIR" "$BACKUP_DIR.undone-$ts"
     step "Done"
     for w in "${WARNINGS[@]}"; do echo "    ${Y}!${N} $w"; done
@@ -1321,6 +1348,11 @@ do_dkms_rebuild() {
         done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
     done
     [[ $n -gt 0 ]] && record "DKMS_REBUILT $KVER"
+    # Which nvidia-peermem build this produced, so a later run can tell that this exact build
+    # still fails to load (another rebuild won't help) from a new one (driver upgraded since)
+    local pk
+    pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
+    [[ -n $pk && -r $pk ]] && sha256sum "$pk" | cut -c1-64 >"$STATE_DIR/peermem-built-$KVER" 2>/dev/null || true
     [[ $n -gt 0 ]] || warn "No nvidia / nvidia-fs DKMS modules found to rebuild (dkms status): if the driver isn't DKMS-built, reinstall it after OFED"
     NEED_REBOOT=1
 }

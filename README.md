@@ -33,6 +33,13 @@ sudo ./gpu-direct-tests/install-deps.sh --uninstall # undo what install-deps.sh 
 `--uninstall` undoes exactly those, keeps files you edited since, and stops if apt would remove
 anything the script didn't install.
 
+If `nvidia_peermem` won't load, `install-deps.sh` tries loading it and works out whether rebuilding
+the NVIDIA DKMS modules against OFED would fix it. It compares the symbol version nvidia_peermem
+expects with the one the installed OFED `ib_core` exports and the one in the OFED `Module.symvers`
+the build uses. It won't plan a rebuild that can't help: when `/usr/src/ofa_kernel` doesn't match
+the installed OFED, when the loaded `ib_core` is an old copy (initramfs or not rebooted), or when
+the module that fails is the one its last rebuild produced.
+
 `gdcheck.sh` checks every wekafs mount (UDP mode, read-only, writable, free space) and runs the GDS
 I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test files always go in a new
 `gdcheck-<host>-<time>-<pid>` directory, removed afterwards unless `--keep`.
@@ -48,7 +55,9 @@ Each node has its own `cufile.json` and PCIe topology, so run the checker on eve
 
 Every run writes `gdcheck-<host>-<time>/` (command logs, a plain-text `gdcheck-report.txt`, and
 `diag/` with dmesg, `nvidia-smi -q`, lspci, modinfo, `ibv_devinfo`, `cufile.json` and weka status)
-and packs a copy into a `.tgz`. That one file is all that's needed to diagnose a failure from
+and packs a copy into a `.tgz`. `diag/peermem-build.log` shows why `nvidia_peermem` doesn't load
+after a rebuild (which module file loads, the symbol versions involved, OFED's `Module.symvers`,
+the DKMS build log). That one file is all that's needed to diagnose a failure from
 elsewhere. The copy is redacted by default: hostnames, usernames in paths, IPs (mapped to
 `10.99.<subnet>.<host>`, so /24 subnets stay grouped), MACs/GUIDs, serials and UUIDs become
 placeholders, and the tarball is named `gdcheck-host1-<time>.tgz`. The log directory keeps the
@@ -144,8 +153,10 @@ disabled, checking the log for `GDRDMA`.
 compat mode, `fs.weka.rdma_write_support`), `gdscheck -p` (WekaFS / Userspace RDMA / PeerDirect).
 **WekaFS**: CLI, running client container, UDP-mode detection, kernel driver; for every wekafs mount: UDP mount option, read-only, writability (dedicated test directory), free space.
 **GDS functional**: gdsio write+verify, write and read throughput with **`allow_compat_mode=false`**
-(so falling back to CPU is an error, not a slowdown), CPU-bounce baseline, and confirmation that
-nvidia-fs I/O counters moved.
+(so falling back to CPU is an error, not a slowdown), CPU bounce-buffer write and read baselines (with GDS shown as a multiple of them,
+and a warning if GDS is slower), and confirmation that
+nvidia-fs I/O counters moved. These run whatever the earlier checks found. If GDS fails, the same
+I/O is repeated with `allow_compat_mode=true` to show what cuFile applications get on that node now.
 
 ## Requirements on the target node
 
