@@ -1321,7 +1321,7 @@ collect_diag() {
 # Tar up a copy of the log directory (next to it) so it's one file to copy off the
 # node. Redacted by default; the log directory itself keeps the real values.
 make_bundle() {
-    local parent base tgz u users=() args=()
+    local parent base tgz u users=() args=() comps=()
     parent=$(dirname "$LOGDIR") base=$(basename "$LOGDIR")
     STAGE=$(mktemp -d) || { STAGE=""; bundle_error "couldn't create a temporary directory"; return 1; }
     if [[ $REDACT -eq 1 ]]; then
@@ -1330,8 +1330,17 @@ make_bundle() {
               "domain=$(timeout 5 hostname -d 2>/dev/null)")
         users=("${SUDO_USER:-}" "$(logname 2>/dev/null)")
         mapfile -t -O "${#users[@]}" users < <(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null)
-        for u in "${TESTDIRS[@]}"; do   # owner of the directory the GDS test ran in
-            users+=("$(stat -c %U "$(dirname "$u")" 2>/dev/null)")
+        # The directories between the Weka mount and the GDS test dir (e.g. 'will' in
+        # /userdata/will/gdcheck-...) are usually a username, and their owner often has no
+        # local account, so redact the path components themselves (as path components only).
+        local d mnt rel
+        for d in "${TESTDIRS[@]}"; do
+            d=$(dirname "$d")
+            mnt=$(stat -c %m "$d" 2>/dev/null) || continue
+            rel=${d#"${mnt%/}"/}
+            [[ $rel == "$d" ]] && continue
+            IFS=/ read -ra comps <<<"$rel"
+            users+=("${comps[@]}" "$(stat -c %U "$d" 2>/dev/null)")
         done
         for u in "${users[@]}"; do
             [[ -n $u && $u != root ]] && args+=("user=$u")
