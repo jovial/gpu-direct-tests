@@ -336,7 +336,7 @@ elif [[ -z $PCRC ]]; then
     else say "And $USED doesn't match the installed $EXPMOD either: see the Module.symvers list above"; fi
 elif [[ $STALE_BUILD -eq 1 && $PCRC != "$ICRC" ]]; then
     bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
-    say "DKMS last compiled it before OFED was installed; every 'dkms install --force' since just reinstalled that old build."
+    say "DKMS last compiled it before OFED was installed or last updated; every 'dkms install --force' since just reinstalled that old build."
     if [[ -n $UCRC && $UCRC == "$ICRC" ]]; then
         say "$USED has the installed OFED's version ($ICRC), so compiling it again fixes this: $REBUILD"
     else
@@ -361,7 +361,7 @@ else
         say "nvidia_peermem's version is the one in: ${BUILT_FROM[*]}"
         [[ -n $USED && $UCRC != "$PCRC" ]] && say "(not $USED, where this tool expected the build to look: see the build log lines above)"
     else
-        say "The Module.symvers the NVIDIA build should use (${USED:-none found}) has ${UCRC:-no $SYM}, and no Module.symvers on this system has $PCRC"
+        say "The Module.symvers the NVIDIA build should use (${USED:-none found}) has ${UCRC:-no $SYM}, and no Module.symvers for this kernel has $PCRC (other kernels' are only listed above)"
     fi
     if [[ -n $USED && $UCRC == "$ICRC" ]]; then
         say "$USED does match the installed $EXPMOD, but nvidia_peermem was built after it last changed, so the build doesn't read it."
@@ -380,7 +380,7 @@ else
     elif [[ -n $GOOD_SV ]]; then
         say "$GOOD_SV matches the installed $EXPMOD ($ICRC), but several files have nvidia_peermem's version, so it's unclear which the build reads: see the build log lines above"
     else
-        say "No Module.symvers on this system matches the installed $EXPMOD. Fix: reinstall OFED's kernel part (apt install --reinstall mlnx-ofed-kernel-dkms), then $REBUILD"
+        say "No Module.symvers for this kernel matches the installed $EXPMOD (a match listed above for another kernel, or without a kernel in its path, isn't used). Fix: reinstall OFED's kernel part (apt install --reinstall mlnx-ofed-kernel-dkms), then $REBUILD"
     fi
 fi
 
