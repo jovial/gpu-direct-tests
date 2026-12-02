@@ -52,6 +52,31 @@ gpy_check() {
         exit 2
     }
 }
+# A helper's KEY=value output (stdin) into variables PREFIX_KEY, for the keys named: KEY for a
+# value (last one wins; "" if absent), KEY@ for a list (an array of every KEY= line; may be empty).
+# Other lines are ignored. E.g. gpy_kv CUFILE CUR WANT SET@ <<<"$out" sets CUFILE_CUR, CUFILE_SET...
+# shellcheck disable=SC2178  # (_gkv_r points at an array or a value)
+gpy_kv() {
+    local _gkv_p=$1 _gkv_k _gkv_line
+    shift
+    local -A _gkv_list=() _gkv_one=()
+    for _gkv_k; do
+        local -n _gkv_r=${_gkv_p}_${_gkv_k%@}
+        if [[ $_gkv_k == *@ ]]; then _gkv_list[${_gkv_k%@}]=1; _gkv_r=(); else _gkv_one[$_gkv_k]=1; _gkv_r=""; fi
+        unset -n _gkv_r
+    done
+    while IFS= read -r _gkv_line; do
+        [[ $_gkv_line =~ ^[A-Z_][A-Z0-9_]*= ]] || continue   # (not stray stderr, nor "=x")
+        _gkv_k=${_gkv_line%%=*}
+        if [[ -n ${_gkv_list[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r+=("${_gkv_line#*=}"); unset -n _gkv_r
+        elif [[ -n ${_gkv_one[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r=${_gkv_line#*=}; unset -n _gkv_r
+        fi
+    done
+    return 0
+}
+# ---- end of the gpy block (the same in every script that has one: tests/bats/contract.bats checks)
 
 # ---------------------------------------------------------------- defaults ---
 DRIVER_BRANCH=580               # 580 = production branch (supports up to CUDA 13.0)
@@ -66,7 +91,7 @@ DO_OFED=1 DO_DRIVER=1 DO_CUDA=1 DO_NCCL=1 DO_PERFTEST=1 DO_NCCL_TESTS=1 DO_HOSTC
 DO_IOMMU_PT=0
 DO_CUFILE=1
 CUFILE_ADDRS=""
-PROC_MOUNTS=/proc/mounts SYS_NET=/sys/class/net   # (tests point these elsewhere)
+PROC_MOUNTS=/proc/mounts SYS_NET=/sys/class/net OFA_ROOT=""   # (tests point these elsewhere)
 HOLD=1
 FORCE_DKMS=0
 ASSUME_YES=0
@@ -327,7 +352,7 @@ module_origin() {
 # What install-deps knows about why nvidia_peermem doesn't load, for the plan output
 PEERMEM_INFO=()
 peermem_report() {
-    local sym=ib_register_peer_memory_client pk ib m sv="" d c lsrc dsrc
+    local sym=ib_register_peer_memory_client pk ib m sv="" c lsrc dsrc
     pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     [[ -n $pk ]] || { PEERMEM_INFO+=("no nvidia_peermem module for $KVER"); return 0; }
     c=$(ko_modversions "$pk" | awk -v s="$sym" '$2 == s {print tolower($1); exit}' || true)
@@ -347,10 +372,8 @@ peermem_report() {
         elif [[ $lsrc == "$dsrc" ]]; then PEERMEM_INFO+=("  the loaded $m is this file")
         else PEERMEM_INFO+=("  the loaded $m is NOT this file (srcversion $lsrc vs $dsrc)"); fi
     fi
-    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default \
-             /var/lib/dkms/mlnx-ofed-kernel; do
-        if [[ -d $d ]]; then sv=$d/Module.symvers; break; fi
-    done
+    ofa_info
+    sv=${OFA_USED:+$OFA_USED/Module.symvers}
     if [[ -n $sv ]]; then
         c=$(awk -v s="$sym" '$2 == s {print tolower($1); exit}' "$sv" 2>/dev/null || true)
         if [[ -n $c ]]; then PEERMEM_INFO+=("OFED Module.symvers a rebuild uses: $sv has $c")
@@ -363,13 +386,11 @@ peermem_report() {
 # Fingerprint of an nvidia_peermem build and what it was built against: the module, the OFED
 # ib_core and the OFED Module.symvers NVIDIA's build takes symbols from (first that exists)
 peermem_build_fp() {
-    local pk d sv=""
+    local pk sv=""
     pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     [[ -n $pk && -r $pk ]] || return 0
-    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default \
-             /var/lib/dkms/mlnx-ofed-kernel; do
-        if [[ -d $d ]]; then sv=$d/Module.symvers; break; fi
-    done
+    ofa_info
+    sv=${OFA_USED:+$OFA_USED/Module.symvers}
     # "v2": records written before rebuilds really compiled (dkms install --force alone) never match
     echo "v2 $( { sha256sum "$pk"; sha256sum "$(peer_exporter_file)"; [[ -r $sv ]] && sha256sum "$sv"; } 2>/dev/null \
         | cut -c1-64 | paste -sd' ' || true)"
@@ -390,16 +411,15 @@ peermem_rebuilt_already() {
 # build is older.
 PEERMEM_DKMS_BUILT="" PEERMEM_OFED_SV=""
 peermem_build_predates_ofed() {
-    local b="" d sv="" pk f
+    local b="" sv="" pk f
     pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     if [[ -n $pk && -r $pk ]]; then
         for f in /var/lib/dkms/nvidia/*/"$KVER"/*/module/nvidia-peermem.ko*; do
             [[ -f $f ]] && cmp -s "$f" "$pk" && { b=$f; break; }
         done
     fi
-    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
-        if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && sv=$d/Module.symvers; break; fi   # (as NVIDIA's Kbuild)
-    done
+    ofa_info
+    sv=$OFA_SYMVERS
     PEERMEM_DKMS_BUILT=${b:+$(file_mtime "$b")} PEERMEM_OFED_SV=${sv:+$(file_mtime "$sv")}
     PEERMEM_DKMS_BUILT=${PEERMEM_DKMS_BUILT:-unknown (no identical copy in the DKMS tree)}
     [[ -n $b && -n $sv && $b -ot $sv ]]
@@ -445,6 +465,20 @@ peermem_needs_rebuild() {
     return 1
 }
 
+# What NVIDIA's nvidia-peermem build takes from OFED for $KVER (gpudirect.peermem ofa): OFA_USED,
+# the first of its OFA_CANDIDATES directories that exists; OFA_SYMVERS, its Module.symvers (if
+# readable), and OFA_SYMVERS_CRC, ib_register_peer_memory_client's CRC there; OFA_EXPORTER, the
+# module exporting that, per OFED's Module.symvers (ib_core if none says)
+ofa_info() {
+    local out
+    if ! out=$(gpy gpudirect.peermem ofa arch="$(uname -m)" kver="$KVER" root="$OFA_ROOT" 2>&1); then
+        warn "Couldn't read OFED's Module.symvers for $KVER (gpudirect.peermem ofa): $out"
+        out=""
+    fi
+    gpy_kv OFA USED SYMVERS SYMVERS_CRC EXPORTER EXPORTER_FROM CANDIDATE@ <<<"$out"
+    OFA_EXPORTER=${OFA_EXPORTER:-ib_core}
+    return 0
+}
 # Returns 0, with PEERMEM_STALE_WHY set, if rebuilding the nvidia DKMS module would fix
 # nvidia_peermem for $KVER: its symbol version (CRC) for ib_register_peer_memory_client differs
 # from the one in the OFED Module.symvers a rebuild would use (it was built before OFED, or
@@ -453,7 +487,7 @@ peermem_needs_rebuild() {
 # kernel still rejects it: then that Module.symvers isn't the loaded OFED's, and a rebuild won't help.
 # Call ofed_diagnose first: the kernel's verdict is only used when OFED's ib_core is the loaded one.
 peermem_stale() {
-    local ko mv crc sv="" svcrc="" icrc="" d disagree=0
+    local ko mv crc icrc="" dm="" out v_VERDICT v_WHY v_DETAIL
     PEERMEM_STALE_WHY="" PEERMEM_SYMVERS_DETAIL=""
     PEERMEM_SYMVERS_BAD=0
     ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
@@ -464,53 +498,23 @@ peermem_stale() {
             && warn "Can't read $ko to check nvidia_peermem against OFED: zstd isn't installed (this run installs it; re-run afterwards)"
         return 1
     fi
-    crc=$(awk '$2 == "ib_register_peer_memory_client" {print tolower($1); exit}' <<<"$mv")
-    if [[ -z $crc ]]; then
-        PEERMEM_STALE_WHY="was built without OFED's peer-memory API (before OFED was installed)"
-        return 0
-    fi
-    # The Module.symvers NVIDIA's nvidia-peermem build takes OFED's symbols from: the first
-    # of these directories that exists (OFA_CANDIDATES in its nvidia-peermem.Kbuild)
-    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default \
-             /var/lib/dkms/mlnx-ofed-kernel; do
-        if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && sv=$d/Module.symvers; break; fi
-    done
-    [[ -n $sv ]] && svcrc=$(awk '$2 == "ib_register_peer_memory_client" {print tolower($1); exit}' "$sv")
-    # Best evidence: the CRC the installed OFED ib_core.ko exports, which is what the kernel checks
-    # (when OFED's ib_core is loaded, or not loaded yet: ofed_diagnose says it's the one on disk)
+    crc=$(awk '$2 == "ib_register_peer_memory_client" {print $1; exit}' <<<"$mv")
+    ofa_info
+    # The CRC the installed OFED module exports (what the kernel checks), and the kernel's verdict
+    # on the last load attempt: gpudirect.peermem says when each counts
     [[ ${OFED_DIAG:-} == @(ok|notloaded) ]] && icrc=$(ko_export_crc "$(peer_exporter_file)" ib_register_peer_memory_client)
-    if [[ -n $icrc ]]; then
-        [[ $crc == "$icrc" ]] && return 1          # matches: this symbol isn't why it fails
-        if [[ -n $sv && $svcrc == "$icrc" ]]; then
-            PEERMEM_STALE_WHY="expects ib_register_peer_memory_client version $crc, but the installed OFED $(peer_exporter) exports $icrc (and $sv, which a rebuild uses, has $icrc)"
-            return 0
-        fi
-        PEERMEM_SYMVERS_BAD=1
-        PEERMEM_SYMVERS_DETAIL="the installed OFED $(peer_exporter) exports ib_register_peer_memory_client version $icrc, nvidia_peermem expects $crc, and "
-        if [[ -n $sv ]]; then PEERMEM_SYMVERS_DETAIL+="$sv (what a rebuild uses) has ${svcrc:-no such symbol}"
-        else PEERMEM_SYMVERS_DETAIL+="there is no OFED Module.symvers for a rebuild to use"; fi
+    [[ ${OFED_DIAG:-} == ok ]] && dm=$(dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2 || true)
+    if ! out=$(gpy gpudirect.peermem stale crc="$crc" no_import="$([[ -n $crc ]] && echo 0 || echo 1)" \
+            symvers="$OFA_SYMVERS" symvers_crc="$OFA_SYMVERS_CRC" installed_crc="$icrc" \
+            exporter="$(peer_exporter)" ofed_diag="${OFED_DIAG:-}" dmesg="$dm" 2>&1); then
+        warn "Couldn't check nvidia_peermem against OFED: $out"
         return 1
     fi
-    # Otherwise, the kernel's verdict on the most recent load attempt, if OFED's ib_core is loaded
-    if [[ ${OFED_DIAG:-} == ok ]] && dmesg 2>/dev/null | grep 'nvidia_peermem:' | tail -2 \
-            | grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client'; then
-        disagree=1
-    fi
-    if [[ -n $sv ]]; then
-        if awk -v c="$crc" '$2 == "ib_register_peer_memory_client" && tolower($1) == c {m = 1} END {exit !m}' "$sv"; then
-            if [[ $disagree -eq 1 ]]; then
-                PEERMEM_SYMVERS_BAD=1
-                PEERMEM_SYMVERS_DETAIL="nvidia_peermem matches $sv, but the loaded OFED ib_core rejects it ('disagrees about version of symbol' in dmesg)"
-            fi
-            return 1
-        fi
-        PEERMEM_STALE_WHY="was built against a different OFED (its ib_register_peer_memory_client symbol version $crc isn't the one in $sv)"
-        return 0
-    fi
-    if [[ $disagree -eq 1 ]]; then
-        PEERMEM_STALE_WHY="was built against a different ib_core than the loaded OFED one (dmesg: 'disagrees about version of symbol ib_register_peer_memory_client')"
-        return 0
-    fi
+    gpy_kv v VERDICT WHY DETAIL <<<"$out"
+    case $v_VERDICT in
+        stale) PEERMEM_STALE_WHY=$v_WHY; return 0 ;;
+        symvers_bad) PEERMEM_SYMVERS_BAD=1 PEERMEM_SYMVERS_DETAIL=$v_DETAIL ;;
+    esac
     return 1
 }
 
@@ -523,13 +527,7 @@ peer_exporter() {
     if [[ $KVER == "$(uname -r)" ]]; then
         m=$(awk '$3 == "ib_register_peer_memory_client" && $4 ~ /^\[/ {gsub(/[][]/, "", $4); print $4; exit}' /proc/kallsyms 2>/dev/null || true)
     fi
-    if [[ -z $m ]]; then
-        for f in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER"/Module.symvers /usr/src/ofa_kernel/"$KVER"/Module.symvers \
-                 /usr/src/ofa_kernel/default/Module.symvers; do
-            m=$(awk '$2 == "ib_register_peer_memory_client" {print $3; exit}' "$f" 2>/dev/null || true)
-            [[ -n $m ]] && { m=${m##*/}; break; }
-        done
-    fi
+    if [[ -z $m ]]; then ofa_info; m=$OFA_EXPORTER; fi
     echo "${m:-ib_core}"
 }
 # File of the OFED module exporting the peer-memory API (see ib_core_file for the search)
@@ -1186,22 +1184,14 @@ weka_resources() {
 # set"), CUFILE_WHY, CUFILE_CUR, CUFILE_WANT and CUFILE_NONE_WHY (why no address was found).
 # Uses RDMA_IPS and WEKA_RES; false if cufile.json can't be parsed (CUFILE_WHY says why).
 cufile_wanted() {
-    local out k v
+    local out
     CUFILE_SET=() CUFILE_WHY=() CUFILE_CUR="" CUFILE_WANT="" CUFILE_NONE_WHY=""
     if ! out=$(gpy gpudirect.netsel plan --cufile "$CUFILE_JSON" --rdma-ips "$RDMA_IPS" \
             --weka-resources "$WEKA_RES" --mounts "$PROC_MOUNTS" --addrs "$CUFILE_ADDRS" 2>&1); then
         CUFILE_WHY=("${out#ERROR=}")
         return 1
     fi
-    while IFS='=' read -r k v; do
-        case $k in
-            SET) CUFILE_SET+=("$v") ;;
-            WHY) CUFILE_WHY+=("$v") ;;
-            CUR) CUFILE_CUR=$v ;;
-            WANT) CUFILE_WANT=$v ;;
-            NONE_WHY) CUFILE_NONE_WHY=$v ;;
-        esac
-    done <<<"$out"
+    gpy_kv CUFILE CUR WANT NONE_WHY SET@ WHY@ <<<"$out"
 }
 
 # ================================================================== MAIN ===

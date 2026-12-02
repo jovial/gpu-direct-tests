@@ -34,6 +34,31 @@ gpy_check() {
         exit 2
     }
 }
+# A helper's KEY=value output (stdin) into variables PREFIX_KEY, for the keys named: KEY for a
+# value (last one wins; "" if absent), KEY@ for a list (an array of every KEY= line; may be empty).
+# Other lines are ignored. E.g. gpy_kv CUFILE CUR WANT SET@ <<<"$out" sets CUFILE_CUR, CUFILE_SET...
+# shellcheck disable=SC2178  # (_gkv_r points at an array or a value)
+gpy_kv() {
+    local _gkv_p=$1 _gkv_k _gkv_line
+    shift
+    local -A _gkv_list=() _gkv_one=()
+    for _gkv_k; do
+        local -n _gkv_r=${_gkv_p}_${_gkv_k%@}
+        if [[ $_gkv_k == *@ ]]; then _gkv_list[${_gkv_k%@}]=1; _gkv_r=(); else _gkv_one[$_gkv_k]=1; _gkv_r=""; fi
+        unset -n _gkv_r
+    done
+    while IFS= read -r _gkv_line; do
+        [[ $_gkv_line =~ ^[A-Z_][A-Z0-9_]*= ]] || continue   # (not stray stderr, nor "=x")
+        _gkv_k=${_gkv_line%%=*}
+        if [[ -n ${_gkv_list[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r+=("${_gkv_line#*=}"); unset -n _gkv_r
+        elif [[ -n ${_gkv_one[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r=${_gkv_line#*=}; unset -n _gkv_r
+        fi
+    done
+    return 0
+}
+# ---- end of the gpy block (the same in every script that has one: tests/bats/contract.bats checks)
 # An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
 need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do

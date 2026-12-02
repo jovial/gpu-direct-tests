@@ -20,6 +20,7 @@ set -uo pipefail
 SYM=ib_register_peer_memory_client
 KVER=$(uname -r) FIX=0 YES=0
 ARCH=$(uname -m)
+OFA_ROOT=""   # (tests point it elsewhere)
 SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")   # (resolving symlinks)
 
 # Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
@@ -43,6 +44,31 @@ gpy_check() {
         exit 2
     }
 }
+# A helper's KEY=value output (stdin) into variables PREFIX_KEY, for the keys named: KEY for a
+# value (last one wins; "" if absent), KEY@ for a list (an array of every KEY= line; may be empty).
+# Other lines are ignored. E.g. gpy_kv CUFILE CUR WANT SET@ <<<"$out" sets CUFILE_CUR, CUFILE_SET...
+# shellcheck disable=SC2178  # (_gkv_r points at an array or a value)
+gpy_kv() {
+    local _gkv_p=$1 _gkv_k _gkv_line
+    shift
+    local -A _gkv_list=() _gkv_one=()
+    for _gkv_k; do
+        local -n _gkv_r=${_gkv_p}_${_gkv_k%@}
+        if [[ $_gkv_k == *@ ]]; then _gkv_list[${_gkv_k%@}]=1; _gkv_r=(); else _gkv_one[$_gkv_k]=1; _gkv_r=""; fi
+        unset -n _gkv_r
+    done
+    while IFS= read -r _gkv_line; do
+        [[ $_gkv_line =~ ^[A-Z_][A-Z0-9_]*= ]] || continue   # (not stray stderr, nor "=x")
+        _gkv_k=${_gkv_line%%=*}
+        if [[ -n ${_gkv_list[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r+=("${_gkv_line#*=}"); unset -n _gkv_r
+        elif [[ -n ${_gkv_one[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r=${_gkv_line#*=}; unset -n _gkv_r
+        fi
+    done
+    return 0
+}
+# ---- end of the gpy block (the same in every script that has one: tests/bats/contract.bats checks)
 
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
 say()  { printf '  %s\n' "$*"; }
@@ -119,6 +145,13 @@ while IFS= read -r f; do
     say "  other copy: $f ($(mtime "$f")), expects $(expects "$f" || true)"
 done < <(find /lib/modules/"$KVER" -name 'nvidia-peermem.ko*' 2>/dev/null)
 
+# What NVIDIA's nvidia-peermem build takes from OFED (the first of its OFA_CANDIDATES that exists)
+if ! out=$(gpy gpudirect.peermem ofa arch="$ARCH" kver="$KVER" root="$OFA_ROOT" 2>&1); then
+    bad "Couldn't read OFED's Module.symvers (gpudirect.peermem ofa): $out"
+    exit 2
+fi
+gpy_kv OFA USED SYMVERS SYMVERS_CRC EXPORTER EXPORTER_FROM CANDIDATE@ <<<"$out"
+
 # ---- ib_core, and the module that actually exports $SYM (ib_core in most OFED builds)
 IBC=$(modinfo -k "$KVER" -F filename ib_core 2>/dev/null | head -1)
 OFED_IB=0
@@ -129,12 +162,8 @@ if [[ $KVER == "$(uname -r)" ]]; then     # the kernel's own answer, if the expo
     EXPMOD=$(awk -v s="$SYM" '$3 == s && $4 ~ /^\[/ {gsub(/[][]/, "", $4); print $4; exit}' /proc/kallsyms 2>/dev/null)
     [[ -n $EXPMOD ]] && EXPWHERE="per /proc/kallsyms"
 fi
-if [[ -z $EXPMOD ]]; then                 # else the module OFED's build recorded for it
-    for f in /usr/src/ofa_kernel/"$ARCH"/"$KVER"/Module.symvers /usr/src/ofa_kernel/"$KVER"/Module.symvers \
-             /usr/src/ofa_kernel/default/Module.symvers; do
-        m=$(awk -v s="$SYM" '$2 == s {print $3; exit}' "$f" 2>/dev/null)
-        [[ -n $m ]] && { EXPMOD=${m##*/}; EXPWHERE="per $f"; break; }
-    done
+if [[ -z $EXPMOD && -n $OFA_EXPORTER_FROM ]]; then   # else the module OFED's build recorded for it
+    EXPMOD=$OFA_EXPORTER EXPWHERE="per $OFA_EXPORTER_FROM"
 fi
 EXPMOD=${EXPMOD:-ib_core}
 [[ -n $EXPWHERE ]] || EXPWHERE="assumed: not loaded, and no OFED Module.symvers names it"
@@ -195,13 +224,14 @@ fi
 # ---- Module.symvers candidates
 USED=""
 say "OFED Module.symvers, in the order NVIDIA's build looks (the first directory that exists is used):"
-for d in /usr/src/ofa_kernel/"$ARCH"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default /var/lib/dkms/mlnx-ofed-kernel; do
+for d in "${OFA_CANDIDATE[@]}"; do
     if [[ ! -e $d ]]; then say "  -          $d (absent)"; continue; fi
     m=" "
-    [[ -z $USED ]] && { USED=$d/Module.symvers; m="*"; }
+    [[ $d == "$OFA_USED" ]] && { USED=$d/Module.symvers; m="*"; }
     say "  $m $(printf '%-10s' "$(symvers_crc "$d/Module.symvers" || true)") $d/Module.symvers $( [[ -r $d/Module.symvers ]] && echo "($(mtime "$d/Module.symvers"))" || echo "(missing)")"
 done
-[[ -L /usr/src/ofa_kernel/default ]] && say "    (/usr/src/ofa_kernel/default -> $(readlink /usr/src/ofa_kernel/default), which resolves to $(readlink -f /usr/src/ofa_kernel/default))"
+d=${OFA_CANDIDATE[2]:-}   # .../ofa_kernel/default
+[[ -L $d ]] && say "    ($d -> $(readlink "$d"), which resolves to $(readlink -f "$d"))"
 UCRC=""
 [[ -n $USED ]] && UCRC=$(symvers_crc "$USED")
 # Every Module.symvers on the system that has $SYM: the one with nvidia_peermem's version is
@@ -233,10 +263,7 @@ for f in /var/lib/dkms/nvidia/*/"$KVER"/*/module/nvidia-peermem.ko*; do
     [[ -f $f ]] && cmp -s "$f" "$PK" && { DKB=$f; break; }     # the build the installed one is a copy of
 done
 if [[ -n $DKB ]]; then NV=${DKB#/var/lib/dkms/nvidia/}; NV=${NV%%/*}; fi   # rebuild that version
-SV_FOR_TIME=""
-for d in /usr/src/ofa_kernel/"$ARCH"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default; do
-    if [[ -d $d ]]; then [[ -r $d/Module.symvers ]] && SV_FOR_TIME=$d/Module.symvers; break; fi
-done
+SV_FOR_TIME=$OFA_SYMVERS
 STALE_BUILD=0
 if [[ -n $DKB ]]; then
     say "NVIDIA DKMS last compiled nvidia-peermem on $(mtime "$DKB") ($DKB)"
@@ -262,85 +289,24 @@ fi
 # ---- verdict
 echo
 echo "${B}Verdict${N}"
-# (build, then install: "dkms install --force" alone reinstalls the old build without compiling)
-REBUILD="sudo dkms build --force nvidia/${NV:-<version>} -k $KVER && sudo dkms install --force nvidia/${NV:-<version>} -k $KVER && sudo modprobe nvidia_peermem"
-ACTION=""
-DISAGREE=0
-grep -q "disagrees about version of symbol $SYM" <<<"${km:-}" && DISAGREE=1
-if [[ ${#MISSING_TOOLS[@]} -gt 0 || $PREAD -eq 0 || ($OFED_IB -eq 1 && $IREAD -eq 0) ]]; then
-    bad "Couldn't read the compressed kernel modules, so there's no verdict"
-    if [[ ${#MISSING_TOOLS[@]} -gt 0 ]]; then
-        say "Missing: ${!MISSING_TOOLS[*]}. Install it (sudo apt install ${!MISSING_TOOLS[*]}) and re-run"
-    fi
-elif [[ $DISAGREE -eq 1 && ( -z $PCRC || -z $ICRC ) && $LOADED_OK -eq 1 ]]; then
-    bad "The kernel says nvidia_peermem 'disagrees about version of symbol $SYM', so both modules have it, but this tool read: expects '${PCRC:-none}', exports '${ICRC:-none}'"
-    say "So reading the module files went wrong here: no verdict. Please report the output of: readelf -sW <decompressed $EXPMOD.ko> | grep $SYM"
-elif [[ $OFED_IB -eq 0 ]]; then
-    bad "The ib_core for $KVER is the inbox one: OFED's kernel modules aren't installed for this kernel"
-    say "Fix: install/build OFED's kernel part for $KVER (install-deps.sh does), then reboot"
-elif [[ $LOADED_OK -eq 0 || $INITRD_BAD -eq 1 ]]; then
-    [[ $LOADED_OK -eq 0 ]] && bad "The loaded $EXPMOD isn't the installed OFED one"
-    [[ $INITRD_BAD -eq 1 ]] && bad "The initramfs has a different $EXPMOD from the installed one, so it's the one that loads at boot"
-    if [[ $INITRD_BAD -eq 1 || $INITRD -ot $IB ]]; then
-        say "Fix: sudo update-initramfs -u -k $KVER, then reboot (the initramfs predates the installed $EXPMOD)"
-    else
-        say "Fix: reboot"
-    fi
-elif [[ -z $ICRC ]]; then
-    bad "The installed $EXPMOD doesn't export $SYM: this OFED has no peer-memory support. Use DMA-BUF, or an OFED with peer memory"
-elif [[ -z $PCRC ]]; then
-    bad "nvidia_peermem was built without OFED's peer-memory API (built before OFED was installed)"
-    if [[ $UCRC == "$ICRC" ]]; then say "Fix (the build will find OFED's symbols now): $REBUILD"; ACTION=rebuild
-    else say "And $USED doesn't match the installed $EXPMOD either: see the Module.symvers list above"; fi
-elif [[ $STALE_BUILD -eq 1 && $PCRC != "$ICRC" ]]; then
-    bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
-    say "DKMS last compiled it before OFED was installed or last updated; every 'dkms install --force' since just reinstalled that old build."
-    if [[ -n $UCRC && $UCRC == "$ICRC" ]]; then
-        say "$USED has the installed OFED's version ($ICRC), so compiling it again fixes this: $REBUILD"
-    else
-        note "But $USED has ${UCRC:-no $SYM}, not $ICRC: rebuild anyway, and if it still fails, reinstall mlnx-ofed-kernel-dkms"
-        say "  $REBUILD"
-    fi
-    ACTION=rebuild
-elif [[ $PCRC == "$ICRC" ]]; then
-    good "nvidia_peermem matches the installed OFED $EXPMOD ($PCRC)"
-    say "So $SYM isn't why it fails. Try: sudo modprobe nvidia_peermem; sudo dmesg | tail"
-elif [[ -n $UCRC && $UCRC == "$ICRC" && ${DKB:-$PK} -ot $USED ]]; then
-    bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
-    say "$USED (what a rebuild uses) has $ICRC and changed after nvidia_peermem was built (OFED updated since), so a rebuild should fix it: $REBUILD"
-    ACTION=rebuild
-else
-    # Which Module.symvers the build really reads: one with nvidia_peermem's version, if any
-    TARGET=$USED
-    if [[ ${#BUILT_FROM[@]} -eq 1 ]]; then TARGET=${BUILT_FROM[0]}
-    elif [[ ${#BUILT_FROM[@]} -gt 1 ]]; then TARGET=""; fi
-    bad "nvidia_peermem expects $PCRC, but the installed OFED $EXPMOD exports $ICRC"
-    if [[ ${#BUILT_FROM[@]} -gt 0 ]]; then
-        say "nvidia_peermem's version is the one in: ${BUILT_FROM[*]}"
-        [[ -n $USED && $UCRC != "$PCRC" ]] && say "(not $USED, where this tool expected the build to look: see the build log lines above)"
-    else
-        say "The Module.symvers the NVIDIA build should use (${USED:-none found}) has ${UCRC:-no $SYM}, and no Module.symvers for this kernel has $PCRC (other kernels' are only listed above)"
-    fi
-    if [[ -n $USED && $UCRC == "$ICRC" ]]; then
-        say "$USED does match the installed $EXPMOD, but nvidia_peermem was built after it last changed, so the build doesn't read it."
-    fi
-    say "So every rebuild reproduces the mismatch: the build reads OFED symbols that aren't from the installed OFED."
-    if [[ -n $GOOD_SV && -n $TARGET && $GOOD_SV -ef $TARGET ]]; then
-        say "But $TARGET already has the installed OFED's version, so a real rebuild should pick it up (one that compiles, not just 'dkms install'): $REBUILD"
-        ACTION=rebuild
-    elif [[ -n $GOOD_SV && -n $TARGET ]]; then
-        say "$GOOD_SV matches the installed $EXPMOD ($ICRC). Fix:"
-        say "  sudo cp -a $TARGET $TARGET.orig"
-        say "  sudo cp $GOOD_SV $TARGET"
-        say "  $REBUILD"
-        say "(or reinstall mlnx-ofed-kernel-dkms, which should regenerate /usr/src/ofa_kernel)"
-        ACTION=copy
-    elif [[ -n $GOOD_SV ]]; then
-        say "$GOOD_SV matches the installed $EXPMOD ($ICRC), but several files have nvidia_peermem's version, so it's unclear which the build reads: see the build log lines above"
-    else
-        say "No Module.symvers for this kernel matches the installed $EXPMOD (a match listed above for another kernel, or without a kernel in its path, isn't used). Fix: reinstall OFED's kernel part (apt install --reinstall mlnx-ofed-kernel-dkms), then $REBUILD"
-    fi
+# The decision is gpudirect.peermem's: it gets the facts gathered above
+args=(kver="$KVER" pcrc="$PCRC" pread="$PREAD" pk="$PK" dkb="$DKB" stale_build="$STALE_BUILD"
+      ofed_ib="$OFED_IB" expmod="$EXPMOD" ib="$IB" icrc="$ICRC" iread="$IREAD" loaded_ok="$LOADED_OK"
+      initrd="$INITRD" initrd_bad="$INITRD_BAD" used="$USED" ucrc="$UCRC" good_sv="$GOOD_SV"
+      dmesg="${km:-}" nv="$NV")
+for f in "${BUILT_FROM[@]}"; do args+=(built_from="$f"); done
+for t in "${!MISSING_TOOLS[@]}"; do args+=(missing="$t"); done
+if ! out=$(gpy gpudirect.peermem verdict "${args[@]}" 2>&1); then
+    bad "No verdict: gpudirect.peermem failed: $out"
+    exit 2
 fi
+while IFS= read -r line; do
+    case ${line%%=*} in
+        BAD) bad "${line#*=}" ;; GOOD) good "${line#*=}" ;; NOTE) note "${line#*=}" ;; SAY) say "${line#*=}" ;;
+    esac
+done <<<"$out"
+gpy_kv V ACTION TARGET <<<"$out"
+ACTION=$V_ACTION TARGET=$V_TARGET
 
 [[ $FIX -eq 1 ]] || { [[ -n $ACTION ]] && echo && say "Re-run with --fix to do this."; exit 1; }
 [[ -n $ACTION ]] || { echo; say "--fix: nothing this tool can fix automatically"; exit 1; }

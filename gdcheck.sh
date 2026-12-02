@@ -44,6 +44,31 @@ gpy_check() {
         exit 2
     }
 }
+# A helper's KEY=value output (stdin) into variables PREFIX_KEY, for the keys named: KEY for a
+# value (last one wins; "" if absent), KEY@ for a list (an array of every KEY= line; may be empty).
+# Other lines are ignored. E.g. gpy_kv CUFILE CUR WANT SET@ <<<"$out" sets CUFILE_CUR, CUFILE_SET...
+# shellcheck disable=SC2178  # (_gkv_r points at an array or a value)
+gpy_kv() {
+    local _gkv_p=$1 _gkv_k _gkv_line
+    shift
+    local -A _gkv_list=() _gkv_one=()
+    for _gkv_k; do
+        local -n _gkv_r=${_gkv_p}_${_gkv_k%@}
+        if [[ $_gkv_k == *@ ]]; then _gkv_list[${_gkv_k%@}]=1; _gkv_r=(); else _gkv_one[$_gkv_k]=1; _gkv_r=""; fi
+        unset -n _gkv_r
+    done
+    while IFS= read -r _gkv_line; do
+        [[ $_gkv_line =~ ^[A-Z_][A-Z0-9_]*= ]] || continue   # (not stray stderr, nor "=x")
+        _gkv_k=${_gkv_line%%=*}
+        if [[ -n ${_gkv_list[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r+=("${_gkv_line#*=}"); unset -n _gkv_r
+        elif [[ -n ${_gkv_one[$_gkv_k]:-} ]]; then
+            local -n _gkv_r=${_gkv_p}_$_gkv_k; _gkv_r=${_gkv_line#*=}; unset -n _gkv_r
+        fi
+    done
+    return 0
+}
+# ---- end of the gpy block (the same in every script that has one: tests/bats/contract.bats checks)
 GDCHECK_ARGS="$*"
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
@@ -542,13 +567,15 @@ check_gdr() {
                 # only what this load attempt logged, not older failures
                 kmsg=$(kmsg_since "$mark" | grep 'nvidia_peermem:')
                 printf '%s\n' "--- dmesg from this load attempt:" "$kmsg" >>"$LOGDIR/peermem-trial-load.log"
-                if grep -qE 'disagrees about version of symbol ib_(un)?register_peer_memory_client' <<<"$kmsg"; then
+                local km_KIND km_SYMBOL
+                gpy_kv km KIND SYMBOL < <(gpy gpudirect.peermem dmesg "$kmsg" 2>/dev/null)
+                if [[ $km_KIND == peer ]]; then
                     local nvv
                     nvv=$(timeout 30 dkms status nvidia -k "$(uname -r)" 2>/dev/null | grep -E ': installed' | sed -nE 's|^nvidia/([^,:]+)[,:].*|\1|p' | head -1)
                     hint="It was built against a different version of the OFED module that exports ib_register_peer_memory_client (ib_core or ib_uverbs). Rebuild the NVIDIA DKMS module now OFED is installed: install-deps.sh does this, or dkms build --force nvidia/${nvv:-<version>} -k $(uname -r) then dkms install --force nvidia/${nvv:-<version>} -k $(uname -r) ('dkms install --force' alone only reinstalls the old build). Then modprobe nvidia_peermem. (If OFED was upgraded since boot, reboot first: the old ib_core may still be loaded.) If a rebuild doesn't change this, the build isn't using the installed OFED's symbols or a different ib_core is loaded: see $LOGDIR/diag/peermem-build.log"
-                elif grep -q 'disagrees about version of symbol' <<<"$kmsg"; then
-                    hint="It doesn't match a loaded module ($(sed -n 's/.*disagrees about version of symbol \([^ ]*\).*/\1/p' <<<"$kmsg" | head -1)): rebuild the NVIDIA driver DKMS modules for $(uname -r), or reboot if the driver was updated since boot"
-                elif grep -q 'Unknown symbol ib_' <<<"$kmsg"; then
+                elif [[ $km_KIND == other ]]; then
+                    hint="It doesn't match a loaded module ($km_SYMBOL): rebuild the NVIDIA driver DKMS modules for $(uname -r), or reboot if the driver was updated since boot"
+                elif [[ $km_KIND == unknown_ib ]]; then
                     hint="The loaded ib_core doesn't export the peer-memory API: the inbox RDMA stack is loaded rather than OFED's, or there is no OFED. install-deps.sh diagnoses which (often: update-initramfs -u, then reboot)"
                 else
                     hint="Usually means it wasn't built against the running MLNX/DOCA-OFED: rebuild the NVIDIA driver DKMS after OFED (install-deps.sh does)"
@@ -1195,7 +1222,10 @@ peermem_build_diag() {
     echo "== initramfs RDMA modules:"
     timeout 60 lsinitramfs /boot/initrd.img-"$k" 2>/dev/null | grep -E '/(ib_core|mlx5_core|mlx_compat)\.ko' || echo "(none, or lsinitramfs unavailable)"
     echo "== OFED Module.symvers ($sym), in the order NVIDIA's build looks:"
-    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$k" /usr/src/ofa_kernel/"$k" /usr/src/ofa_kernel/default /var/lib/dkms/mlnx-ofed-kernel; do
+    local OFA_CANDIDATE=()
+    gpy_kv OFA CANDIDATE@ < <(gpy gpudirect.peermem ofa arch="$(uname -m)" kver="$k" 2>&1 \
+        || echo "(gpudirect.peermem ofa failed: no candidate list)" >&2)
+    for d in "${OFA_CANDIDATE[@]}"; do
         [[ -e $d ]] || { echo "$d: absent"; continue; }
         echo "$d: $(grep -sw "$sym" "$d/Module.symvers" | cut -f1 || true) $(stat -c '%y' "$d/Module.symvers" 2>/dev/null | cut -d. -f1)"
     done

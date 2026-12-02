@@ -39,6 +39,8 @@ Leave code in bash when it mostly runs commands and checks exit codes, or when a
 - Each module has pure functions (inputs in, results out, no global state) and a `main(argv)` CLI:
   `python3 -m gpudirect.<module> <command> ...`.
 - CLI output is meant for bash to read: plain lines, or `KEY=value` lines (see `netsel.plan`).
+  Take inputs as options or `key=value` arguments (see `peermem verdict`); facts bash gathered go
+  in, decisions and messages come out.
   Exit status: 0 = ok, 1 = not found / can't decide (with `ERROR=...` where useful), 2 = usage
   error or unreadable input.
 - Errors are explicit. When something can't be read, say so; never guess. The redactor exits
@@ -54,7 +56,18 @@ directly. The installed console scripts (`src/gpudirect/cli.py`) set `GPUDIRECT_
 Python and `GPUDIRECT_SRC=""` (that Python already has the package, so nothing is prepended).
 Each script calls `gpy_check` after parsing its arguments: it stops with a clear message if
 python3 or `$GPUDIRECT_SRC/gpudirect` is missing (e.g. a script copied on its own), rather than
-letting helpers fail one by one into wrong results. Keep the `gpy` block identical in every script.
+letting helpers fail one by one into wrong results.
+
+Read `KEY=value` output with `gpy_kv PREFIX KEY... <<<"$out"`, naming the keys the script uses:
+`KEY` for one value (`$PREFIX_KEY`, "" if absent), `KEY@` for a repeated key (the array
+`PREFIX_KEY`). It writes to the caller's `local` of that name if there is one. Don't hand-roll
+`while IFS='=' read` loops. For lines that must be handled in order (peermem-check's `BAD=`/`SAY=`
+verdict lines), loop over the output and `case` on the key.
+
+The gpy block (`gpy`, `gpy_check`, `gpy_kv`, up to `# ---- end of the gpy block`) is the same in
+every script but for its `GPUDIRECT_SRC=` line: change all copies together.
+`tests/bats/contract.bats` checks that, and that each `gpy_kv` call reads exactly the keys the
+Python CLI prints; add a case there for every new `gpy_kv` call.
 
 ## Script structure
 
@@ -95,7 +108,8 @@ uv run ruff check . && uv run ruff format --check .
   warnings silently while it detects).
 - When you move bash logic into Python, prove the two are equivalent before deleting the bash, on
   real data where possible (e.g. every module in `/lib/modules`, a real gdcheck bundle). Keep the
-  test that shows it.
+  test that shows it. For decision logic, keep the old bash as a fixture and run both over every
+  combination of facts (`tests/test_peermem_equiv.py`); check the harness catches a planted bug.
 
 ## Privacy and safety
 

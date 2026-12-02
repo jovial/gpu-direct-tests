@@ -13,7 +13,7 @@ actually work on a GPU node, with a tick or cross per check.
 | [`tools/peermem-check.sh`](tools/peermem-check.sh) | Why `nvidia_peermem` won't load: compares the symbol version it expects with what the installed OFED `ib_core` exports, the OFED `Module.symvers` NVIDIA's build uses, and the `ib_core` in the initramfs. Says whether a DKMS rebuild will help; `--fix` repairs a stale `Module.symvers` and rebuilds |
 | [`tools/gds-bench.sh`](tools/gds-bench.sh) | gdsio sweep on Weka: GDS vs CPU bounce buffer, CSV output |
 | [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy / set `rdma_dev_addr_list` and `fs.weka.rdma_write_support` keeping comments (same as `python3 -m gpudirect.cufile`) |
-| [`src/gpudirect/`](src/gpudirect) | Python helpers the scripts call (stdlib only): module symbol versions (`kmod`), `cufile.json` (`cufile`), NIC address choice for cuFile (`netsel`), the support-bundle redactor (`redact`). See [CLAUDE.md](CLAUDE.md) for what goes where |
+| [`src/gpudirect/`](src/gpudirect) | Python helpers the scripts call (stdlib only): module symbol versions (`kmod`), `cufile.json` (`cufile`), NIC address choice for cuFile (`netsel`), whether a DKMS rebuild fixes `nvidia_peermem` (`peermem`), the support-bundle redactor (`redact`). See [CLAUDE.md](CLAUDE.md) for what goes where |
 | [`examples/cufile.json.weka-snippet`](examples/cufile.json.weka-snippet) | cuFile settings needed for Weka |
 | [`docs/weka-gds-setup.md`](docs/weka-gds-setup.md) | Creating Weka filesystems and mounting clients in DPDK mode, configuring GDS |
 | [`docs/vm-gdr.md`](docs/vm-gdr.md) | GPUDirect RDMA in VMs: running the VM test, hypervisor requirements, OpenStack notes |
