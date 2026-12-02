@@ -558,6 +558,19 @@ check_gdr() {
         pass "Legacy nv_peer_mem module loaded"
     elif modinfo nvidia_peermem >/dev/null 2>&1; then
         warn "nvidia_peermem installed but not loaded" "modprobe nvidia_peermem; persist it in /etc/modules-load.d/gpudirect.conf (install-deps.sh does). 'Invalid argument' means the driver wasn't built against MLNX/DOCA-OFED"
+        # Trial load to show whether it *can* load (and why not), then unload again so
+        # the node is left as we found it.
+        if [[ $EUID -eq 0 ]]; then
+            local err
+            if run peermem-trial-load 30 modprobe nvidia_peermem; then
+                info "Trial load of nvidia_peermem worked (unloaded again)" "So it only needs loading at boot: /etc/modules-load.d/gpudirect.conf"
+                modprobe -r nvidia_peermem >>"$LOGDIR/peermem-trial-load.log" 2>&1
+            else
+                err=$(grep -v '^\$' "$LOGDIR/peermem-trial-load.log" | head -1)
+                fail "nvidia_peermem fails to load: ${err:-see log}" "See $LOGDIR/peermem-trial-load.log and diag/dmesg.log. 'Invalid argument'/'Unknown symbol' = not built against the running MLNX/DOCA-OFED; rebuild the NVIDIA driver DKMS after OFED"
+            fi
+            dmesg 2>/dev/null | grep -iE 'peermem|peer_mem|nvidia' | tail -20 >>"$LOGDIR/peermem-trial-load.log"
+        fi
     else
         info "nvidia_peermem not installed"
     fi
@@ -1099,6 +1112,7 @@ make_bundle() {
     parent=$(dirname "$LOGDIR") base=$(basename "$LOGDIR")
     if tar czf "$LOGDIR.tgz" -C "$parent" --exclude="$base/.created-dirs" --exclude="$base/cufile_tool.py" "$base" 2>/dev/null; then
         printf '  %sTo get help, send this file: %s%s\n' "$C_B" "$LOGDIR.tgz" "$C_0"
+        echo "  (It contains hostnames, IP addresses, hardware serials/GUIDs and mount paths; no passwords or keys)"
     else
         echo "  Couldn't create $LOGDIR.tgz; send the $LOGDIR directory instead"
     fi
