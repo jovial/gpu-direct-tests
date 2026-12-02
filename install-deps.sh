@@ -138,6 +138,7 @@ PLATFORM_NOTES=()
 die()  { echo "${R}✘ $*${N}" >&2; exit 1; }
 WARNINGS=()
 NEED_REBOOT=0
+REBOOT_WHY=""     # found while planning: a reboot is needed even if nothing is installed
 
 apt_install() { apt-get install -y --no-install-recommends "$@"; }
 # curl for the NVIDIA/DOCA downloads. If no proxy is set in the environment (sudo drops it by
@@ -999,7 +1000,10 @@ if [[ $OFED_PRESENT -eq 1 && ! -d /sys/module/nvidia_peermem ]]; then
         initramfs)
             warn "$OFED_DIAG_MSG"
             plan "update-initramfs -u -k $KVER so OFED's ib_core/mlx5 load at boot instead of the inbox ones (reboot afterwards)" do_initramfs ;;
-        stale|nosym)
+        stale)
+            warn "nvidia_peermem can't load yet: $OFED_DIAG_MSG"
+            REBOOT_WHY="the loaded ib_core isn't the installed OFED one" ;;
+        nosym)
             warn "nvidia_peermem can't load yet: $OFED_DIAG_MSG" ;;
         notloaded|ok) ;;
     esac
@@ -1162,7 +1166,14 @@ if [[ ${#WARNINGS[@]} -gt 0 ]]; then
 fi
 WARNINGS=()
 if [[ ${#PLAN_DESC[@]} -eq 0 ]]; then
-    echo; echo "${G}Nothing to do: all dependencies are in place.${N}"
+    echo
+    if [[ -n $REBOOT_WHY ]]; then
+        echo "${Y}Nothing to install, but reboot: $REBOOT_WHY (see the notes above).${N} Then re-run this script."
+    elif [[ $OFED_PRESENT -eq 1 && -n ${DRV_VER:-} && ! -d /sys/module/nvidia_peermem ]]; then
+        echo "${Y}Nothing this script can change, but nvidia_peermem doesn't load: see the notes above.${N}"
+    else
+        echo "${G}Nothing to do: all dependencies are in place.${N}"
+    fi
     exit 0
 fi
 echo; echo "  ${B}Planned changes:${N}"
@@ -1491,7 +1502,9 @@ for w in "${WARNINGS[@]}"; do echo "    ${Y}!${N} $w"; done
 for w in "${PLATFORM_NOTES[@]}"; do echo "    ${Y}!${N} Platform: $w"; done
 info "Still to do by hand: Weka client mount in DPDK mode, /etc/cufile.json (examples/cufile.json.weka-snippet)."
 info "See docs/weka-gds-setup.md."
-if [[ $NEED_REBOOT -eq 1 ]]; then
+if [[ -n $REBOOT_WHY && $NEED_REBOOT -eq 0 ]]; then
+    echo "    ${B}Reboot now${N}: $REBOOT_WHY. Then run:"
+elif [[ $NEED_REBOOT -eq 1 ]]; then
     echo "    ${B}Reboot now${N} so the new OFED/driver/nvidia-fs modules load in the right order, then run:"
 else
     echo "    Next:"
