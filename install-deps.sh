@@ -29,7 +29,29 @@ shopt -s extglob   # @(a|b) patterns in [[ ]]
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
 PROG=${0##*/}
-SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")   # (resolving symlinks)
+
+# Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
+# the current directory gets imported (these scripts run as root). From a clone, our src/ goes first
+# on sys.path. The installed console scripts set GPUDIRECT_PY to their venv's python, which has the
+# package already, and GPUDIRECT_SRC to "".
+GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/src}
+gpy() {
+    "${GPUDIRECT_PY:-python3}" -I -c 'import runpy, sys
+src = sys.argv.pop(1)
+if src:
+    sys.path.insert(0, src)
+runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@"
+}
+# Without the helpers, checks would give wrong answers rather than errors: stop instead
+gpy_check() {
+    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "${0##*/}: needs python3" >&2; exit 2; }
+    [[ -z $GPUDIRECT_SRC || -f $GPUDIRECT_SRC/gpudirect/__init__.py ]] || {
+        echo "${0##*/}: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
+             "gpu-direct-tests clone (it needs src/ there), or install it with uv (see README.md)" >&2
+        exit 2
+    }
+}
 
 # ---------------------------------------------------------------- defaults ---
 DRIVER_BRANCH=580               # 580 = production branch (supports up to CUDA 13.0)
@@ -44,6 +66,7 @@ DO_OFED=1 DO_DRIVER=1 DO_CUDA=1 DO_NCCL=1 DO_PERFTEST=1 DO_NCCL_TESTS=1 DO_HOSTC
 DO_IOMMU_PT=0
 DO_CUFILE=1
 CUFILE_ADDRS=""
+PROC_MOUNTS=/proc/mounts SYS_NET=/sys/class/net   # (tests point these elsewhere)
 HOLD=1
 FORCE_DKMS=0
 ASSUME_YES=0
@@ -104,40 +127,6 @@ Steps (all considered by default except --iommu-pt):
   -h, --help            This help
 EOF
 }
-
-ORIG_ARGS=("$@")
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -y|--yes)           ASSUME_YES=1; shift ;;
-        -n|--dry-run)       DRY_RUN=1; shift ;;
-        --uninstall)        UNINSTALL=1; shift ;;
-        --driver-branch)    DRIVER_BRANCH=$2; shift 2 ;;
-        --cuda)             CUDA_VERSION=${2/./-}; shift 2 ;;
-        --doca-repo)        DOCA_REPO=$2; DOCA_REPO_SET=1; shift 2 ;;
-        --perftest-ref)     PERFTEST_REF=$2; shift 2 ;;
-        --nccl-tests-ref)   NCCL_TESTS_REF=$2; shift 2 ;;
-        --src-dir)          SRC_DIR=$2; shift 2 ;;
-        --skip-ofed)        DO_OFED=0; shift ;;
-        --skip-driver)      DO_DRIVER=0; shift ;;
-        --skip-cuda)        DO_CUDA=0; shift ;;
-        --skip-nccl)        DO_NCCL=0; DO_NCCL_TESTS=0; shift ;;
-        --skip-perftest)    DO_PERFTEST=0; shift ;;
-        --skip-nccl-tests)  DO_NCCL_TESTS=0; shift ;;
-        --skip-host-config) DO_HOSTCFG=0; shift ;;
-        --skip-cufile)      DO_CUFILE=0; shift ;;
-        --cufile-addrs)     CUFILE_ADDRS=$2; shift 2 ;;
-        --iommu-pt)         DO_IOMMU_PT=1; shift ;;
-        --no-hold)          HOLD=0; shift ;;
-        --rebuild-dkms)     FORCE_DKMS=1; shift ;;
-        --keep-other-headers) KEEP_OTHER_HEADERS=1; shift ;;
-        -h|--help)          usage; exit 0 ;;
-        *) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
-    esac
-done
-
-[[ $DRIVER_BRANCH =~ ^[0-9]+$ ]] || { echo "$PROG: bad --driver-branch: $DRIVER_BRANCH" >&2; exit 2; }
-[[ $CUDA_VERSION == auto || $CUDA_VERSION =~ ^[0-9]+-[0-9]+$ ]] \
-    || { echo "$PROG: bad --cuda: $CUDA_VERSION (want e.g. 13-0)" >&2; exit 2; }
 
 # ---------------------------------------------------------------- helpers ---
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
@@ -280,93 +269,18 @@ ofed_diagnose() {
     fi
 }
 
-# Run "CMD... <file>" on a module file, decompressed to a temporary file first if it's a
-# .ko.zst/.xz/.gz: kmod may be built without zstd/xz support (the kernel decompresses modules
-# at load time), and binutils can't read compressed modules at all.
-ko_plain() {
-    local ko=$1 tmp rc=0
-    shift
-    case $ko in
-        *.zst|*.xz|*.gz)
-            tmp=$(mktemp) || return 1
-            case $ko in
-                *.zst) zstd -qdc "$ko" ;;
-                *.xz)  xz -dc "$ko" ;;
-                *.gz)  gzip -dc "$ko" ;;
-            esac >"$tmp" 2>/dev/null && "$@" "$tmp" || rc=1
-            rm -f "$tmp"
-            return $rc ;;
-        *) "$@" "$ko" ;;
-    esac
-}
-# The symbol versions (CRCs) a module expects from the modules it uses: "0x<crc>\t<symbol>"
+# The symbol versions (CRCs) a module expects from the modules it uses: "0x<crc> <symbol>" lines.
+# Read by gpudirect.kmod first: kmod 31 (Ubuntu 24.04) can't read the variable-length __versions
+# entries of Ubuntu's 6.8 kernels ("could not get modversions: Invalid argument").
 ko_modversions() {
     local out
-    # Read the ELF table ourselves first: kmod 31 (Ubuntu 24.04) can't read the variable-length
-    # __versions entries of Ubuntu's 6.8 kernels ("could not get modversions: Invalid argument")
-    out=$(ko_plain "$1" _elf_import_crcs 2>/dev/null || true)
+    out=$(gpy gpudirect.kmod imports "$1" 2>/dev/null || true)
     [[ -n $out ]] || out=$(modprobe --dump-modversions "$1" 2>/dev/null || true)
-    [[ -n $out ]] || out=$(ko_plain "$1" modprobe --dump-modversions 2>/dev/null || true)
     [[ -n $out ]] && printf '%s\n' "$out"
 }
 # The CRC a module exports for SYMBOL (what the kernel compares an importer's against at load
 # time), as 0x%08x, or nothing
-ko_export_crc() { ko_plain "$1" _elf_export_crc "$2" 2>/dev/null || true; }
-# Section "NAME" of ELF file $2: prints "offset size" (decimal), or nothing
-_elf_section() {
-    readelf -SW "$2" 2>/dev/null | awk -v n="$1" '{sub(/^ *\[ *[0-9]+\] */, "")} $1 == n {print $4, $5; exit}' \
-        | { read -r o z && [[ -n $o ]] && echo "$(( 0x$o )) $(( 0x$z ))"; }
-}
-# Symbol versions (CRCs) module file $1 expects, read from its __versions section, as
-# "0x<crc> <symbol>" lines. Handles the classic fixed 64-byte entries (u64 crc, name) and the
-# variable-length ones some kernels use (u32 entry length, u32 crc, name, padded to 4 bytes),
-# which kmod 31 (Ubuntu 24.04) can't read.
-_elf_import_crcs() {
-    local o z
-    read -r o z < <(_elf_section __versions "$1") || return 1
-    [[ -n $z && $z -gt 8 ]] || return 1
-    od -An -v -tu1 -j "$o" -N "$z" "$1" | awk -v size="$z" '
-        { for (i = 1; i <= NF; i++) b[n++] = $i }
-        function le32(p) { return b[p] + 256 * (b[p+1] + 256 * (b[p+2] + 256 * b[p+3])) }
-        function hex(p) { return sprintf("0x%02x%02x%02x%02x", b[p+3], b[p+2], b[p+1], b[p]) }
-        END {
-            classic = (size % 64 == 0 && b[4] + b[5] + b[6] + b[7] == 0)
-            p = 0
-            while (p + 8 < size) {
-                if (classic) { c = hex(p); step = 64 }
-                else { step = le32(p); c = hex(p + 4); if (step < 12 || step % 4 || p + step > size) exit 1 }
-                name = ""
-                for (q = p + 8; q < p + step && q < size && b[q] != 0; q++) name = name sprintf("%c", b[q])
-                print c, name
-                p += step
-            }
-        }'
-}
-# CRC module file $2 exports for symbol $1, as 0x%08x. Via the __crc_<sym> symbol (into __kcrctab*,
-# or absolute before kernel 5.19); else via the export table: __kcrctab* is parallel to __ksymtab*,
-# and __ksymtab*'s relocations name the exported (global) symbol of each entry.
-_elf_export_crc() {
-    local sym=$1 f=$2 val ndx off sec roff ko kz sz esz
-    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}')
-    if [[ -n ${val:-} && -n ${ndx:-} ]]; then
-        if [[ $ndx == ABS ]]; then printf '0x%08x\n' $(( 0x$val & 0xffffffff )); return 0; fi
-        off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
-        [[ -n $off ]] || return 1
-        printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
-        return 0
-    fi
-    read -r sec roff < <(readelf -rW "$f" 2>/dev/null | awk -v s="$sym" '
-        /^Relocation section/ { sec = $3; gsub(/\047/, "", sec) }
-        sec ~ /^\.rela__ksymtab(_gpl)?$/ && $5 == s && $6 == "+" && $7 == "0" { print sec, $1; exit }')
-    [[ -n ${sec:-} ]] || return 1
-    sec=${sec#.rela}
-    read -r _ sz < <(_elf_section "$sec" "$f")
-    read -r ko kz < <(_elf_section "${sec/ksymtab/kcrctab}" "$f")
-    [[ -n ${sz:-} && -n ${kz:-} && $kz -gt 0 ]] || return 1
-    esz=$(( sz / (kz / 4) ))
-    [[ $esz -gt 0 && $(( 0x$roff % esz )) -eq 0 ]] || return 1
-    printf '0x%s\n' "$(od -An -tx4 -j $(( ko + 0x$roff / esz * 4 )) -N4 "$f" | tr -d ' \n')"
-}
+ko_export_crc() { gpy gpudirect.kmod export-crc "$1" "$2" 2>/dev/null || true; }
 
 # Kernel messages since a point (timestamps, so a full ring buffer doesn't matter)
 kmsg_mark() { dmesg 2>/dev/null | tail -1 | sed -nE 's/^\[ *([0-9]+\.[0-9]+)\].*/\1/p' || true; }
@@ -747,22 +661,6 @@ plan_to_front() {
 }
 have() { HAVE+=("$*"); }
 
-# --------------------------------------------------------------- preflight ---
-# shellcheck source=/dev/null
-. /etc/os-release
-[[ ${ID:-} == ubuntu ]] || die "This script targets Ubuntu (found ${ID:-unknown})"
-[[ ${VERSION_ID:-} == 24.04 ]] || warn "Targeted at Ubuntu 24.04, found $VERSION_ID; repo paths may be wrong"
-[[ $(uname -m) == x86_64 ]] || die "Only x86_64 is handled (found $(uname -m))"
-[[ $DRY_RUN -eq 1 || $EUID -eq 0 ]] || die "Run as root (sudo $PROG), or use --dry-run to only see the plan"
-UBU=${VERSION_ID/./}                  # 2404
-KVER=$(uname -r)
-CUDA_REPO=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$UBU/x86_64
-DOCA_URL=https://linux.mellanox.com/public/repo/doca/$DOCA_REPO/ubuntu$VERSION_ID/x86_64/
-
-if [[ -d /sys/firmware/efi ]] && command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then
-    warn "Secure Boot is enabled: DKMS modules (OFED, nvidia, nvidia-fs) must be signed with an enrolled MOK, or they won't load"
-fi
-
 # ============================================================= UNINSTALL ===
 list_block() { [[ $# -gt 0 ]] && printf '%s\n' "$@" | sort | paste -sd' ' | fold -s -w 96 | sed 's/^/          /'; return 0; }
 # Packages apt would remove for these install args (simulation only)
@@ -961,6 +859,409 @@ do_uninstall() {
     echo "    ${B}Reboot${N} so the kernel modules match what is installed now."
 }
 
+APT_UPDATED=0
+apt_update() { [[ $APT_UPDATED -eq 1 ]] || { apt-get update; APT_UPDATED=1; }; }
+
+do_base() {
+    apt_update
+    apt_install "${BASE_MISSING[@]}" \
+        || die "Base package install failed (is linux-headers-$KVER available? HWE/custom kernels need matching headers)"
+}
+
+do_cuda_repo() {
+    # Record the pin before cuda-keyring is installed: the package may create the same file,
+    # and its copy must not be taken for an original to restore on --uninstall.
+    track_file /etc/apt/preferences.d/cuda-repository-pin-600
+    if ! pkg_installed cuda-keyring; then
+        local tmp; tmp=$(mktemp -d)
+        dl -fsSL -o "$tmp/cuda-keyring.deb" "$CUDA_REPO/cuda-keyring_1.1-1_all.deb"
+        dpkg -i "$tmp/cuda-keyring.deb"
+        rm -rf "$tmp"
+    fi
+    # Prefer NVIDIA's repo over Ubuntu's for driver/CUDA packages (NVIDIA's standard pin file)
+    dl -fsSL "$CUDA_REPO/cuda-ubuntu$UBU.pin" | write_file /etc/apt/preferences.d/cuda-repository-pin-600
+    APT_UPDATED=0
+}
+
+add_doca_repo() {  # add_doca_repo URL [LIST_FILE] [KEYRING]
+    local url=$1 list=${2:-/etc/apt/sources.list.d/doca.list}
+    dl -fsSI "$url" >/dev/null || die "DOCA repo not found: $url (see --doca-repo)"
+    # DOCA >= 3.3 repos are signed with a key shipped in the repo (doca_keyring.gpg);
+    # older ones (e.g. latest-3.2-LTS) with the 2014 Mellanox key.
+    local kr=${3:-/usr/share/keyrings/doca-archive-keyring.gpg} tmp
+    tmp=$(mktemp)
+    track_file "$kr"
+    if dl -fsSL -o "$tmp" "${url}doca_keyring.gpg"; then
+        if grep -q 'BEGIN PGP' "$tmp"; then gpg --dearmor --yes -o "$kr" "$tmp"; else install -m 644 "$tmp" "$kr"; fi
+    else
+        dl -fsSL https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub | gpg --dearmor --yes -o "$kr"
+    fi
+    rm -f "$tmp"
+    echo "deb [signed-by=$kr] $url ./" | write_file "$list"
+    # The CUDA repo pin (600) would otherwise make its older copies of shared packages
+    # (e.g. mft) beat DOCA's; equal priority lets the higher version win.
+    printf 'Package: *\nPin: origin linux.mellanox.com\nPin-Priority: 600\n' | write_file /etc/apt/preferences.d/doca-repository-pin-600
+    APT_UPDATED=0; apt_update
+}
+
+do_ofed() {
+    add_doca_repo "$DOCA_URL"
+    apt_install doca-ofed \
+        || die "doca-ofed install failed (see apt output above). A DKMS build error usually means kernel $KVER isn't in this DOCA release's support matrix (logs under /var/lib/dkms/); a 'Hash Sum mismatch' is a repo-side problem: retry later or pick another --doca-repo"
+    hold doca-ofed mlnx-ofed-kernel-dkms mlnx-ofed-kernel-utils
+    NEED_REBOOT=1
+    info "doca-ofed $(pkg_version doca-ofed)"
+    # So the first boot loads OFED's ib_core/mlx5 rather than inbox copies from the old initramfs
+    do_initramfs
+}
+
+do_purge_other_headers() {
+    apt-get purge -y --allow-change-held-packages "${OTHER_HDRS[@]}"
+}
+
+do_dpkg_configure() {
+    dpkg --configure -a || warn "dpkg --configure -a still fails: see dkms status and the build logs under /var/lib/dkms/mlnx-ofed-kernel/"
+}
+
+do_initramfs() {
+    command -v update-initramfs >/dev/null || { warn "update-initramfs not found: regenerate the initramfs for $KVER yourself"; return 0; }
+    update-initramfs -u -k "$KVER"
+    record "INITRAMFS_UPDATED $KVER"
+    NEED_REBOOT=1
+}
+
+# OFED's kernel part missing / not DKMS: install mlnx-ofed-kernel-dkms at the version of the
+# installed OFED userspace (never mix versions), from a DOCA repo (added if none configured).
+do_ofed_kmod_pkg() {
+    if [[ -n $FIX_DOCA_URL ]]; then
+        # Own list/keyring names: don't touch a DOCA repo that is already configured
+        add_doca_repo "$FIX_DOCA_URL" "/etc/apt/sources.list.d/doca-$FIX_DOCA_REL.list" "/usr/share/keyrings/doca-$FIX_DOCA_REL-archive-keyring.gpg"
+    else
+        apt_update
+    fi
+    local v=$OFED_UTILS_VER
+    if [[ -n $v ]]; then
+        repo_has_version mlnx-ofed-kernel-dkms "$v" \
+            || die "mlnx-ofed-kernel-dkms $v (matching your installed OFED userspace) isn't available from the configured repos. Not installing a different version: pass --doca-repo <release> for the DOCA release your OFED came from"
+        apt_install --allow-downgrades --reinstall "mlnx-ofed-kernel-dkms=$v" || true   # a failed build is reported below
+    else
+        apt_install --reinstall mlnx-ofed-kernel-dkms || true
+    fi
+    hold mlnx-ofed-kernel-dkms
+    [[ $(ib_core_file) == */@(updates|extra)/* ]] || dkms autoinstall -k "$KVER" || true
+    if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
+        local log; log=$(dkms_log mlnx-ofed-kernel)
+        [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
+        die "OFED's ib_core still isn't built for $KVER. $(ofed_kmod_reason) The half-configured mlnx-ofed-kernel-dkms package is recorded: 'install-deps.sh --uninstall' removes it again. Alternatives: boot a kernel this OFED supports${OFED_BUILT_FOR:+ (e.g. $OFED_BUILT_FOR, which it was built for)}, or move to a newer DOCA-OFED"
+    fi
+    # The DKMS postinst builds for every kernel with headers installed. If one of them fails (an older
+    # OFED vs. a newer kernel), dpkg leaves the package half-configured and apt keeps erroring.
+    if ! pkg_installed mlnx-ofed-kernel-dkms; then
+        local bad
+        bad=$(dkms status mlnx-ofed-kernel 2>/dev/null | grep -v ': installed' | sed -nE 's|^[^,]+, ([^,]+),.*|\1|p' | paste -sd' ' || true)
+        warn "OFED's modules were built for $KVER, but the build failed for other installed kernel(s): ${bad:-see dkms status}. dpkg marks mlnx-ofed-kernel-dkms half-configured, so apt reports errors until that's fixed: if you don't boot those kernels, remove their headers (apt purge linux-headers-<kernel>) and run 'dpkg --configure -a'; otherwise move to a DOCA-OFED that supports them"
+    fi
+    warn "OFED ${OFED_UTILS_VER%%.OFED*} is now built for $KVER only as far as newer kernels allow: a kernel update it doesn't support (e.g. OFED 24.10 doesn't build for Ubuntu 6.8.0-151) leaves the NIC on inbox drivers after reboot. Hold the kernel (apt-mark hold linux-generic linux-image-generic linux-headers-generic, or the -hwe-24.04 variants) until you've moved to a DOCA-OFED that supports the newer kernel"
+    do_dkms_rebuild
+    do_initramfs
+}
+
+do_ofed_kmods() {
+    local out=/var/log/gpu-direct-tests-dkms-$KVER.log
+    dkms autoinstall -k "$KVER" >"$out" 2>&1 || warn "dkms autoinstall reported errors (output: $out)"
+    if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
+        local log; log=$(dkms_log mlnx-ofed-kernel)
+        tail -15 "$out" | sed 's/^/      /'
+        [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
+        die "OFED's ib_core still isn't installed for $KVER. $(ofed_kmod_reason)"
+    fi
+    do_dkms_rebuild
+    do_initramfs
+}
+
+do_rdma() {
+    apt_update
+    apt_install "${RDMA_MISSING[@]}"
+}
+
+do_driver() {
+    apt_update
+    if (( DRIVER_BRANCH >= 590 )); then
+        # Newer branches: a pinning package selects the branch for the 'nvidia-open' metapackage
+        apt_install "nvidia-driver-pinning-$DRIVER_BRANCH"
+        APT_UPDATED=0; apt_update
+        apt_install nvidia-open
+    else
+        apt_install "nvidia-open-$DRIVER_BRANCH"
+    fi
+    local drv; drv=$(installed_matching 'nvidia-dkms-*' | head -1)
+    [[ -n $drv ]] && hold "$drv"
+    NEED_REBOOT=1
+}
+
+do_cuda() {
+    apt_update
+    apt-cache show "cuda-toolkit-$CUDA_VERSION" >/dev/null 2>&1 || die "cuda-toolkit-$CUDA_VERSION not in the CUDA repo (see --cuda)"
+    apt_install "${CUDA_PKGS[@]}" \
+        || die "CUDA/GDS install failed. nvidia-fs-dkms needs the driver's DKMS sources; see /var/lib/dkms/nvidia-fs/*/build/make.log or /var/lib/dkms/nvidia-fs/*/$KVER/*/log/make.log"
+    hold nvidia-fs nvidia-fs-dkms
+}
+
+do_cuda_profile() {
+    write_file /etc/profile.d/cuda.sh <<'EOF'
+# Added by gpu-direct-tests/install-deps.sh
+export CUDA_HOME=/usr/local/cuda
+case ":$PATH:" in *:/usr/local/cuda/bin:*) ;; *) export PATH=/usr/local/cuda/bin:/usr/local/cuda/gds/tools:$PATH ;; esac
+EOF
+}
+
+# Recompile a DKMS module for a kernel and install it. "dkms install --force" alone only
+# reinstalls the module DKMS built before (e.g. before OFED was installed): it doesn't compile.
+# Versions of DKMS module $1 to rebuild for kernel $2: those installed for it, else every
+# registered one (e.g. a new kernel it isn't built for yet)
+dkms_versions() {
+    local v
+    v=$(dkms status "$1" -k "$2" 2>/dev/null | grep -E ': installed' | sed -nE "s|^$1/([^,:]+)[,:].*|\1|p" | sort -u || true)
+    [[ -n $v ]] || v=$(dkms status "$1" 2>/dev/null | sed -nE "s|^$1/([^,:]+)[,:].*|\1|p" | sort -u || true)
+    [[ -n $v ]] && printf '%s\n' "$v"
+    return 0
+}
+dkms_rebuild() { dkms build --force "$1" -k "$2" && dkms install --force "$1" -k "$2"; }
+do_dkms_rebuild() {
+    local mod mv n=0 built=0
+    for mod in nvidia nvidia-fs; do
+        while read -r mv; do
+            [[ -z $mv ]] && continue
+            info "dkms build --force + install --force $mod/$mv -k $KVER"
+            if dkms_rebuild "$mod/$mv" "$KVER"; then
+                [[ $mod == nvidia ]] && built=1
+            else
+                warn "DKMS rebuild of $mod/$mv failed"
+            fi
+            n=$((n + 1))
+        done < <(dkms_versions "$mod" "$KVER")
+    done
+    [[ $n -gt 0 ]] && record "DKMS_REBUILT $KVER"
+    # Which nvidia-peermem build this produced, so a later run can tell that this exact build
+    # still fails to load (another rebuild won't help) from a new one (driver upgraded since)
+    # (only if the nvidia build succeeded: otherwise the module on disk is the old one)
+    if [[ $built -eq 1 ]]; then
+        mkdir -p "$STATE_DIR"; peermem_build_fp >"$STATE_DIR/peermem-built-$KVER" 2>/dev/null || true
+    else
+        rm -f "$STATE_DIR/peermem-built-$KVER"
+    fi
+    DKMS_REBUILT_NOW=$built
+    [[ $n -gt 0 ]] || warn "No nvidia / nvidia-fs DKMS modules found to rebuild (dkms status): if the driver isn't DKMS-built, reinstall it after OFED"
+    NEED_REBOOT=1
+}
+
+do_nccl() {
+    apt_update
+    local major=${CUDA_DOT%%.*} v
+    v=$(apt-cache madison libnccl-dev | awk -v c="+cuda$CUDA_DOT" '{gsub(/ /,"",$3)} substr($3, length($3)-length(c)+1) == c {print $3; exit}')
+    [[ -z $v ]] && v=$(apt-cache madison libnccl-dev | awk -v c="+cuda$major." 'index($3, c) {print $3; exit}')
+    [[ -n $v ]] || die "No libnccl-dev for CUDA $major.x in the CUDA repo"
+    apt_install "libnccl2=$v" "libnccl-dev=$v"
+    hold libnccl2 libnccl-dev
+    info "NCCL $v"
+}
+
+git_checkout() {  # url dir ref
+    track_dir "$SRC_DIR"
+    if [[ -d $2/.git ]]; then
+        git -C "$2" fetch --tags --quiet origin
+    else
+        mkdir -p "$(dirname "$2")"
+        git clone --quiet "$1" "$2"
+    fi
+    git -C "$2" checkout --quiet "$3"
+    git -C "$2" clean -fdxq
+}
+
+do_perftest() {
+    [[ -f $CUDA_HOME/include/cuda.h ]] || die "$CUDA_HOME/include/cuda.h missing: install CUDA first"
+    git_checkout https://github.com/linux-rdma/perftest "$SRC_DIR/perftest" "$PERFTEST_REF"
+    (
+        cd "$SRC_DIR/perftest"
+        ./autogen.sh >/dev/null 2>&1
+        ./configure --prefix=/usr/local CUDA_H_PATH="$CUDA_HOME/include/cuda.h" >configure.out 2>&1 \
+            || { tail -30 configure.out; exit 1; }
+        make -j"$(nproc)" >make.out 2>&1 || { tail -30 make.out; exit 1; }
+        rm -rf stage
+        make install DESTDIR="$PWD/stage" >/dev/null
+    ) || die "perftest build failed (see $SRC_DIR/perftest)"
+    # Install from the staging dir file by file, so each file is recorded (and backed up if it existed)
+    local rel f
+    mapfile -t rel < <(cd "$SRC_DIR/perftest/stage" && find . -type f -o -type l)
+    for f in "${rel[@]}"; do
+        f=${f#.}
+        track_file "$f"
+        mkdir -p "$(dirname "$f")"
+        cp -a "$SRC_DIR/perftest/stage$f" "$f"
+    done
+    perftest_has_cuda /usr/local/bin/ib_write_bw \
+        || die "perftest built without CUDA support: check $SRC_DIR/perftest/configure.out"
+    if grep -q -- '--use_cuda_dmabuf' <<<"$(perftest_help /usr/local/bin/ib_write_bw)"; then
+        info "/usr/local/bin/ib_write_bw has --use_cuda and --use_cuda_dmabuf"
+    else
+        warn "perftest built without --use_cuda_dmabuf (rdma-core lacks ibv_reg_dmabuf_mr?)"
+    fi
+    [[ $(command -v ib_write_bw) == /usr/local/bin/ib_write_bw ]] \
+        || warn "'ib_write_bw' on PATH is $(command -v ib_write_bw), not the CUDA build in /usr/local/bin"
+}
+
+do_nccl_tests() {
+    git_checkout https://github.com/NVIDIA/nccl-tests "$SRC_DIR/nccl-tests" "$NCCL_TESTS_REF"
+    make -C "$SRC_DIR/nccl-tests" -j"$(nproc)" CUDA_HOME="$CUDA_HOME" NCCL_HOME=/usr >"$SRC_DIR/nccl-tests.make.out" 2>&1 \
+        || { tail -30 "$SRC_DIR/nccl-tests.make.out"; die "nccl-tests build failed (see $SRC_DIR/nccl-tests.make.out)"; }
+    local b
+    for b in "$SRC_DIR"/nccl-tests/build/*_perf; do
+        track_file "/usr/local/bin/${b##*/}"
+        ln -sf "$b" /usr/local/bin/
+    done
+}
+
+do_modules_load() { printf '%s\n' "$MODS_CONTENT" | write_file /etc/modules-load.d/gpudirect.conf; }
+do_cufile() {
+    local new
+    if [[ ! -f $CUFILE_JSON ]]; then warn "$CUFILE_JSON not found after the GDS install: not configured"; return 0; fi
+    RDMA_IPS=$(rdma_ipv4s) WEKA_RES=$(weka_resources)
+    cufile_wanted || { warn "${CUFILE_WHY[*]}"; return 0; }
+    [[ ${#CUFILE_SET[@]} -gt 0 ]] || return 0
+    new=$(gpy gpudirect.cufile set "$CUFILE_JSON" "${CUFILE_SET[@]}") || { warn "Could not edit $CUFILE_JSON"; return 0; }
+    printf '%s\n' "$new" | write_file "$CUFILE_JSON"
+    info "$CUFILE_JSON: $(printf '%s; ' "${CUFILE_WHY[@]}" | sed 's/; $//')"
+    [[ -z $CUFILE_WANT ]] && warn "cufile.json rdma_dev_addr_list not set: $CUFILE_NONE_WHY"
+    return 0
+}
+do_memlock()      { printf '%s\n' "$MEMLOCK_CONTENT" | write_file /etc/security/limits.d/90-memlock.conf; }
+do_persistenced() {
+    if systemctl enable nvidia-persistenced >/dev/null 2>&1; then
+        record "SERVICE_ENABLED nvidia-persistenced"
+    else
+        warn "Could not enable nvidia-persistenced"
+    fi
+}
+
+do_iommu_pt() {
+    # A drop-in: read after /etc/default/grub and the cloud-image drop-ins (e.g. 50-cloudimg-settings.cfg),
+    # so it works even where those override GRUB_CMDLINE_LINUX_DEFAULT. Remove the file to undo.
+    write_file /etc/default/grub.d/99-gpudirect-iommu.cfg <<'EOF'
+# Added by gpu-direct-tests/install-deps.sh: IOMMU passthrough for GPUDirect RDMA / GDS
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT iommu=pt"
+EOF
+    update-grub
+    grep -q 'iommu=pt' /boot/grub/grub.cfg || warn "iommu=pt not found in /boot/grub/grub.cfg after update-grub: check your boot loader setup"
+    NEED_REBOOT=1
+}
+
+# ------------------------------------------------------------ cufile.json ---
+# cuFile (WekaFS GDS uses its userspace RDMA): rdma_dev_addr_list must list this node's RDMA NIC IPs
+CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
+# "<ip> <netdev> <rdma dev/port> <prefix len>" for each IPv4 address on the netdev of an ACTIVE RDMA
+# port, or on a device stacked on it (VLAN, IPoIB child, bond: RoCE GIDs include those addresses)
+rdma_ipv4s() {
+    local dev ifc n u ip
+    command -v rdma >/dev/null 2>&1 || return 0
+    while read -r dev ifc; do
+        n=("$ifc")
+        for u in "$SYS_NET/$ifc"/upper_*; do [[ -e $u ]] && n+=("${u##*/upper_}"); done
+        for ifc in "${n[@]}"; do
+            while read -r ip; do [[ -n $ip ]] && echo "${ip%/*} $ifc $dev ${ip#*/}"; done \
+                < <(ip -o -4 addr show dev "$ifc" scope global 2>/dev/null | awk '{print $4}')
+        done
+    done < <(rdma link show 2>/dev/null | awk '{s = ""; n = ""; for (i = 1; i < NF; i++) {if ($i == "state") s = $(i+1); if ($i == "netdev") n = $(i+1)} if (s == "ACTIVE" && n != "") print $2, n}')
+}
+# "weka local resources" output for each running Weka client container (local: needs no login).
+# In DPDK mode the client's dataplane IPs live there, not on the OS netdevs.
+weka_resources() {
+    local c
+    command -v weka >/dev/null 2>&1 || return 0
+    for c in $(timeout 30 weka local ps 2>/dev/null | awk 'NR > 1 && $2 == "Running" {print $1}'); do
+        timeout 30 weka local resources -C "$c" 2>/dev/null || true
+    done
+    return 0
+}
+# What cufile.json needs (gpudirect.netsel decides): sets CUFILE_SET (args for "gpudirect.cufile
+# set"), CUFILE_WHY, CUFILE_CUR, CUFILE_WANT and CUFILE_NONE_WHY (why no address was found).
+# Uses RDMA_IPS and WEKA_RES; false if cufile.json can't be parsed (CUFILE_WHY says why).
+cufile_wanted() {
+    local out k v
+    CUFILE_SET=() CUFILE_WHY=() CUFILE_CUR="" CUFILE_WANT="" CUFILE_NONE_WHY=""
+    if ! out=$(gpy gpudirect.netsel plan --cufile "$CUFILE_JSON" --rdma-ips "$RDMA_IPS" \
+            --weka-resources "$WEKA_RES" --mounts "$PROC_MOUNTS" --addrs "$CUFILE_ADDRS" 2>&1); then
+        CUFILE_WHY=("${out#ERROR=}")
+        return 1
+    fi
+    while IFS='=' read -r k v; do
+        case $k in
+            SET) CUFILE_SET+=("$v") ;;
+            WHY) CUFILE_WHY+=("$v") ;;
+            CUR) CUFILE_CUR=$v ;;
+            WANT) CUFILE_WANT=$v ;;
+            NONE_WHY) CUFILE_NONE_WHY=$v ;;
+        esac
+    done <<<"$out"
+}
+
+# ================================================================== MAIN ===
+# Everything above only defines functions and defaults; everything below runs. Sourcing the script
+# (as tests/ does) stops here.
+[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0
+
+ORIG_ARGS=("$@")
+# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
+need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -y|--yes)           ASSUME_YES=1; shift ;;
+        -n|--dry-run)       DRY_RUN=1; shift ;;
+        --uninstall)        UNINSTALL=1; shift ;;
+        --driver-branch)    need_arg "$@"; DRIVER_BRANCH=$2; shift 2 ;;
+        --cuda)             need_arg "$@"; CUDA_VERSION=${2/./-}; shift 2 ;;
+        --doca-repo)        need_arg "$@"; DOCA_REPO=$2; DOCA_REPO_SET=1; shift 2 ;;
+        --perftest-ref)     need_arg "$@"; PERFTEST_REF=$2; shift 2 ;;
+        --nccl-tests-ref)   need_arg "$@"; NCCL_TESTS_REF=$2; shift 2 ;;
+        --src-dir)          need_arg "$@"; SRC_DIR=$2; shift 2 ;;
+        --skip-ofed)        DO_OFED=0; shift ;;
+        --skip-driver)      DO_DRIVER=0; shift ;;
+        --skip-cuda)        DO_CUDA=0; shift ;;
+        --skip-nccl)        DO_NCCL=0; DO_NCCL_TESTS=0; shift ;;
+        --skip-perftest)    DO_PERFTEST=0; shift ;;
+        --skip-nccl-tests)  DO_NCCL_TESTS=0; shift ;;
+        --skip-host-config) DO_HOSTCFG=0; shift ;;
+        --skip-cufile)      DO_CUFILE=0; shift ;;
+        --cufile-addrs)     need_arg "$@"; CUFILE_ADDRS=$2; shift 2 ;;
+        --iommu-pt)         DO_IOMMU_PT=1; shift ;;
+        --no-hold)          HOLD=0; shift ;;
+        --rebuild-dkms)     FORCE_DKMS=1; shift ;;
+        --keep-other-headers) KEEP_OTHER_HEADERS=1; shift ;;
+        -h|--help)          usage; exit 0 ;;
+        *) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+gpy_check
+
+[[ $DRIVER_BRANCH =~ ^[0-9]+$ ]] || { echo "$PROG: bad --driver-branch: $DRIVER_BRANCH" >&2; exit 2; }
+[[ $CUDA_VERSION == auto || $CUDA_VERSION =~ ^[0-9]+-[0-9]+$ ]] \
+    || { echo "$PROG: bad --cuda: $CUDA_VERSION (want e.g. 13-0)" >&2; exit 2; }
+
+# --------------------------------------------------------------- preflight ---
+# shellcheck source=/dev/null
+. /etc/os-release
+[[ ${ID:-} == ubuntu ]] || die "This script targets Ubuntu (found ${ID:-unknown})"
+[[ ${VERSION_ID:-} == 24.04 ]] || warn "Targeted at Ubuntu 24.04, found $VERSION_ID; repo paths may be wrong"
+[[ $(uname -m) == x86_64 ]] || die "Only x86_64 is handled (found $(uname -m))"
+[[ $DRY_RUN -eq 1 || $EUID -eq 0 ]] || die "Run as root (sudo $PROG), or use --dry-run to only see the plan"
+UBU=${VERSION_ID/./}                  # 2404
+KVER=$(uname -r)
+CUDA_REPO=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$UBU/x86_64
+DOCA_URL=https://linux.mellanox.com/public/repo/doca/$DOCA_REPO/ubuntu$VERSION_ID/x86_64/
+
+if [[ -d /sys/firmware/efi ]] && command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then
+    warn "Secure Boot is enabled: DKMS modules (OFED, nvidia, nvidia-fs) must be signed with an enrolled MOK, or they won't load"
+fi
+
 if [[ $UNINSTALL -eq 1 ]]; then
     PHASE=uninstall
     do_uninstall
@@ -973,7 +1274,7 @@ fi
 # ---- 1. base packages
 BASE_PKGS=(ca-certificates curl gnupg wget git build-essential dkms "linux-headers-$KVER"
            autoconf automake libtool pkg-config pciutils iproute2 python3 numactl mokutil kmod
-           zstd xz-utils binutils)   # (the last three: reading compressed kernel modules' symbol versions)
+           zstd)   # (reading .ko.zst modules' symbol versions; .xz/.gz are read with Python's stdlib)
 mapfile -t BASE_MISSING < <(missing_pkgs "${BASE_PKGS[@]}")
 if [[ ${#BASE_MISSING[@]} -gt 0 ]]; then
     plan "apt install ${BASE_MISSING[*]}" do_base
@@ -1250,143 +1551,6 @@ if [[ $DO_NCCL_TESTS -eq 1 ]]; then
 fi
 
 # ---- 8. host config
-# cuFile (WekaFS GDS uses its userspace RDMA): rdma_dev_addr_list must list this node's RDMA NIC IPs
-CUFILE_JSON=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
-CUFILE_PY=$SELF_DIR/tools/cufile-tool.py
-# "<ip> <netdev> <rdma dev/port> <prefix len>" for each IPv4 address on the netdev of an ACTIVE RDMA
-# port, or on a device stacked on it (VLAN, IPoIB child, bond: RoCE GIDs include those addresses)
-rdma_ipv4s() {
-    local dev ifc n u ip
-    command -v rdma >/dev/null 2>&1 || return 0
-    while read -r dev ifc; do
-        n=("$ifc")
-        for u in /sys/class/net/"$ifc"/upper_*; do [[ -e $u ]] && n+=("${u##*/upper_}"); done
-        for ifc in "${n[@]}"; do
-            while read -r ip; do [[ -n $ip ]] && echo "${ip%/*} $ifc $dev ${ip#*/}"; done \
-                < <(ip -o -4 addr show dev "$ifc" scope global 2>/dev/null | awk '{print $4}')
-        done
-    done < <(rdma link show 2>/dev/null | awk '{s = ""; n = ""; for (i = 1; i < NF; i++) {if ($i == "state") s = $(i+1); if ($i == "netdev") n = $(i+1)} if (s == "ACTIVE" && n != "") print $2, n}')
-}
-# The Weka client's dataplane NICs, from "weka local resources" (local, no login needed), as
-# "<netdev> <ip> <prefix len>" lines. In DPDK mode these IPs live in Weka, not on the OS netdev.
-weka_nets() {
-    local c
-    command -v weka >/dev/null 2>&1 || return 0
-    for c in $(timeout 30 weka local ps 2>/dev/null | awk 'NR > 1 && $2 == "Running" {print $1}'); do
-        # Row tokens ending at or after the IPS header column are the IPs (the gateway column,
-        # also IPv4, ends before it), then the netmask
-        timeout 30 weka local resources -C "$c" 2>/dev/null | awk '
-            /^NET DEVICE/ { col = index($0, " IPS ") + 1; next }
-            col && NF == 0 { col = 0 }
-            col { line = $0; pos = 0; ips = ""; mask = 32
-                  while (match(line, /[^ ]+/)) {
-                      t = substr(line, RSTART, RLENGTH); e = pos + RSTART + RLENGTH - 1
-                      if (e >= col) {
-                          if (ips == "" && t ~ /^[0-9]+(\.[0-9]+){3}(,[0-9]+(\.[0-9]+){3})*$/) ips = t
-                          else if (ips != "" && t ~ /^[0-9]+$/) { mask = t; break }
-                      }
-                      pos += RSTART + RLENGTH - 1; line = substr(line, RSTART + RLENGTH)
-                  }
-                  n = split(ips, a, ","); for (i = 1; i <= n; i++) print $1, a[i], mask }' || true
-    done | sort -u
-    return 0
-}
-# Weka backend IPv4 addresses from the wekafs mount sources (what df shows, e.g. "10.0.1.5,10.0.1.6/fs"),
-# resolving host names
-weka_backends() {
-    local src h
-    while read -r src; do
-        [[ $src == */* ]] || continue   # a bare filesystem name (local client mount) names no backend
-        src=${src%%/*}
-        for h in ${src//[,+]/ }; do
-            if [[ $h =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then echo "$h"
-            else getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}' || true; fi
-        done
-    done < <(awk '$3 == "wekafs" {print $1}' /proc/mounts 2>/dev/null) | sort -u
-    return 0
-}
-# same_net IP1 IP2 PREFIXLEN
-same_net() {
-    awk -v a="$1" -v b="$2" -v p="$3" 'function n(x,  o) { split(x, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
-        BEGIN { m = 2 ^ (32 - p); exit !(int(n(a) / m) == int(n(b) / m)) }'
-}
-# Detected IPs for rdma_dev_addr_list: OS IPs on ACTIVE RDMA ports, preferring those on a Weka
-# dataplane NIC, on the same network as a Weka dataplane IP, or on a Weka backend's network. Sets CUFILE_DETECTED (comma list)
-# and CUFILE_DETECT_NOTE.
-cufile_detect() {
-    local ip ifc dev pfx wif wip wpfx pick=()
-    CUFILE_DETECTED="" CUFILE_DETECT_NOTE=""
-    if [[ -n $WEKA_NETS$WEKA_BACKENDS ]]; then
-        while read -r ip ifc dev pfx; do
-            [[ -n $ip ]] || continue
-            while read -r wif wip wpfx; do
-                [[ -n $wif ]] || continue
-                if [[ $wif == "$ifc" ]] || same_net "$ip" "$wip" "$wpfx"; then pick+=("$ip"); continue 2; fi
-            done <<<"$WEKA_NETS"
-            while read -r wip; do
-                [[ -n $wip ]] && same_net "$ip" "$wip" "$pfx" && { pick+=("$ip"); continue 2; }
-            done <<<"$WEKA_BACKENDS"
-        done <<<"$RDMA_IPS"
-        [[ ${#pick[@]} -gt 0 ]] && CUFILE_DETECT_NOTE="on Weka's networks"
-    fi
-    if [[ ${#pick[@]} -eq 0 ]]; then
-        mapfile -t pick < <(awk 'NF {print $1}' <<<"$RDMA_IPS")
-        [[ ${#pick[@]} -gt 0 && -n $WEKA_NETS$WEKA_BACKENDS ]] && CUFILE_DETECT_NOTE="none on Weka's networks, so all RDMA NIC IPs"
-    fi
-    CUFILE_DETECTED=$(printf '%s\n' "${pick[@]}" | awk 'NF && !s[$0]++' | paste -sd,)
-}
-# Why nothing was detected, naming the Weka NICs that have no OS address
-cufile_none_why() {
-    local wif wip wpfx out=()
-    while read -r wif wip wpfx; do
-        [[ -n $wif ]] || continue
-        awk -v i="$wif" '$2 == i {x = 1} END {exit !x}' <<<"$RDMA_IPS" || out+=("$wif (Weka: $wip/$wpfx)")
-    done <<<"$WEKA_NETS"
-    if [[ ${#out[@]} -gt 0 ]]; then
-        echo "no IPv4 address in the OS on Weka's dataplane NICs ${out[*]}: in DPDK mode those IPs exist only inside Weka, and cuFile finds its RDMA NICs by OS address. Give each NIC an OS address on Weka's data network (netplan), then re-run, or pass --cufile-addrs A,B"
-    else
-        echo "no IPv4 address on an ACTIVE RDMA port found${WEKA_BACKENDS:+ (Weka backends: $(paste -sd' ' <<<"$WEKA_BACKENDS"))}. Configure the NIC IPs, or pass --cufile-addrs A,B"
-    fi
-}
-# "ip (netdev rdma-dev/port), ..." for comma-separated IPs
-cufile_describe() {
-    local ip l out=()
-    for ip in ${1//,/ }; do
-        l=$(awk -v ip="$ip" '$1 == ip {print $2, $3; exit}' <<<"$RDMA_IPS")
-        out+=("$ip${l:+ ($l)}")
-    done
-    local IFS=,; echo "${out[*]}" | sed 's/,/, /g'
-}
-# What cufile.json needs: sets CUFILE_SET (args for cufile-tool.py set) and CUFILE_WHY
-cufile_wanted() {
-    local cfg cur ip bad=() want
-    CUFILE_SET=() CUFILE_WHY=() CUFILE_DETECT_NOTE=""
-    cfg=$(python3 "$CUFILE_PY" show "$CUFILE_JSON" 2>&1) || { CUFILE_WHY=("can't parse $CUFILE_JSON: ${cfg#ERROR=}"); return 1; }
-    cur=$(sed -n 's/^rdma_dev_addr_list=//p' <<<"$cfg")
-    for ip in ${cur//,/ }; do
-        awk -v ip="$ip" '$1 == ip {x = 1} END {exit !x}' <<<"$RDMA_IPS" || bad+=("$ip")
-    done
-    if [[ -n $CUFILE_ADDRS ]]; then
-        want=$CUFILE_ADDRS
-    elif [[ -n $cur && ${#bad[@]} -gt 0 && $(wc -w <<<"${cur//,/ }") -gt ${#bad[@]} ]]; then
-        # keep a hand-picked list (e.g. per-GPU NICs): only drop the entries that aren't usable
-        want=$(for ip in ${cur//,/ }; do [[ " ${bad[*]} " == *" $ip "* ]] || echo "$ip"; done | paste -sd,)
-    elif [[ -z $cur || ${#bad[@]} -gt 0 ]]; then
-        cufile_detect
-        want=$CUFILE_DETECTED
-    else
-        want=$cur
-    fi
-    if [[ $want != "$cur" && -n $want ]]; then
-        CUFILE_SET+=("addrs=$want")
-        CUFILE_WHY+=("rdma_dev_addr_list=[$(cufile_describe "$want")]${CUFILE_DETECT_NOTE:+ ($CUFILE_DETECT_NOTE)} (was [${cur//,/, }]${bad:+; not on an ACTIVE RDMA port: ${bad[*]}})")
-    fi
-    if [[ $(sed -n 's/^weka_rdma_write_support=//p' <<<"$cfg") != true ]]; then
-        CUFILE_SET+=(weka_write=true)
-        CUFILE_WHY+=("fs.weka.rdma_write_support=true (GPU-direct writes to WekaFS)")
-    fi
-    CUFILE_CUR=$cur CUFILE_WANT=$want
-}
 MODS=()
 [[ $DO_OFED -eq 1 || $OFED_PRESENT -eq 1 ]] && MODS+=(nvidia_peermem)
 MODS+=(nvidia-fs)
@@ -1410,7 +1574,7 @@ if [[ $DO_HOSTCFG -eq 1 ]]; then
     fi
 fi
 if [[ $DO_CUFILE -eq 1 ]]; then
-    RDMA_IPS=$(rdma_ipv4s) WEKA_NETS=$(weka_nets) WEKA_BACKENDS=$(weka_backends)
+    RDMA_IPS=$(rdma_ipv4s) WEKA_RES=$(weka_resources)
     if [[ ! -f $CUFILE_JSON ]]; then
         # installed by libcufile (nvidia-gds): configure it after that install
         if [[ " ${CUDA_PKGS[*]} " == *" nvidia-gds-"* ]]; then
@@ -1422,7 +1586,7 @@ if [[ $DO_CUFILE -eq 1 ]]; then
         warn "${CUFILE_WHY[*]}"
     else
         if [[ -z $CUFILE_WANT ]]; then
-            warn "cufile.json rdma_dev_addr_list${CUFILE_CUR:+ (has ${CUFILE_CUR//,/ }, not on an ACTIVE RDMA port)}: $(cufile_none_why)"
+            warn "cufile.json rdma_dev_addr_list${CUFILE_CUR:+ (has ${CUFILE_CUR//,/ }, not on an ACTIVE RDMA port)}: $CUFILE_NONE_WHY"
         fi
         if [[ ${#CUFILE_SET[@]} -gt 0 ]]; then
             plan "Edit $CUFILE_JSON: $(printf '%s; ' "${CUFILE_WHY[@]}" | sed 's/; $//')" do_cufile
@@ -1545,302 +1709,6 @@ PHASE=apply
 # set -e stops on any failing command; say where, instead of exiting silently (-E: also in functions)
 set -E
 trap 'echo "${R}✘ Failed (exit $?) at line $LINENO: $BASH_COMMAND${N}" >&2' ERR
-APT_UPDATED=0
-apt_update() { [[ $APT_UPDATED -eq 1 ]] || { apt-get update; APT_UPDATED=1; }; }
-
-do_base() {
-    apt_update
-    apt_install "${BASE_MISSING[@]}" \
-        || die "Base package install failed (is linux-headers-$KVER available? HWE/custom kernels need matching headers)"
-}
-
-do_cuda_repo() {
-    # Record the pin before cuda-keyring is installed: the package may create the same file,
-    # and its copy must not be taken for an original to restore on --uninstall.
-    track_file /etc/apt/preferences.d/cuda-repository-pin-600
-    if ! pkg_installed cuda-keyring; then
-        local tmp; tmp=$(mktemp -d)
-        dl -fsSL -o "$tmp/cuda-keyring.deb" "$CUDA_REPO/cuda-keyring_1.1-1_all.deb"
-        dpkg -i "$tmp/cuda-keyring.deb"
-        rm -rf "$tmp"
-    fi
-    # Prefer NVIDIA's repo over Ubuntu's for driver/CUDA packages (NVIDIA's standard pin file)
-    dl -fsSL "$CUDA_REPO/cuda-ubuntu$UBU.pin" | write_file /etc/apt/preferences.d/cuda-repository-pin-600
-    APT_UPDATED=0
-}
-
-add_doca_repo() {  # add_doca_repo URL [LIST_FILE] [KEYRING]
-    local url=$1 list=${2:-/etc/apt/sources.list.d/doca.list}
-    dl -fsSI "$url" >/dev/null || die "DOCA repo not found: $url (see --doca-repo)"
-    # DOCA >= 3.3 repos are signed with a key shipped in the repo (doca_keyring.gpg);
-    # older ones (e.g. latest-3.2-LTS) with the 2014 Mellanox key.
-    local kr=${3:-/usr/share/keyrings/doca-archive-keyring.gpg} tmp
-    tmp=$(mktemp)
-    track_file "$kr"
-    if dl -fsSL -o "$tmp" "${url}doca_keyring.gpg"; then
-        if grep -q 'BEGIN PGP' "$tmp"; then gpg --dearmor --yes -o "$kr" "$tmp"; else install -m 644 "$tmp" "$kr"; fi
-    else
-        dl -fsSL https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub | gpg --dearmor --yes -o "$kr"
-    fi
-    rm -f "$tmp"
-    echo "deb [signed-by=$kr] $url ./" | write_file "$list"
-    # The CUDA repo pin (600) would otherwise make its older copies of shared packages
-    # (e.g. mft) beat DOCA's; equal priority lets the higher version win.
-    printf 'Package: *\nPin: origin linux.mellanox.com\nPin-Priority: 600\n' | write_file /etc/apt/preferences.d/doca-repository-pin-600
-    APT_UPDATED=0; apt_update
-}
-
-do_ofed() {
-    add_doca_repo "$DOCA_URL"
-    apt_install doca-ofed \
-        || die "doca-ofed install failed (see apt output above). A DKMS build error usually means kernel $KVER isn't in this DOCA release's support matrix (logs under /var/lib/dkms/); a 'Hash Sum mismatch' is a repo-side problem: retry later or pick another --doca-repo"
-    hold doca-ofed mlnx-ofed-kernel-dkms mlnx-ofed-kernel-utils
-    NEED_REBOOT=1
-    info "doca-ofed $(pkg_version doca-ofed)"
-    # So the first boot loads OFED's ib_core/mlx5 rather than inbox copies from the old initramfs
-    do_initramfs
-}
-
-do_purge_other_headers() {
-    apt-get purge -y --allow-change-held-packages "${OTHER_HDRS[@]}"
-}
-
-do_dpkg_configure() {
-    dpkg --configure -a || warn "dpkg --configure -a still fails: see dkms status and the build logs under /var/lib/dkms/mlnx-ofed-kernel/"
-}
-
-do_initramfs() {
-    command -v update-initramfs >/dev/null || { warn "update-initramfs not found: regenerate the initramfs for $KVER yourself"; return 0; }
-    update-initramfs -u -k "$KVER"
-    record "INITRAMFS_UPDATED $KVER"
-    NEED_REBOOT=1
-}
-
-# OFED's kernel part missing / not DKMS: install mlnx-ofed-kernel-dkms at the version of the
-# installed OFED userspace (never mix versions), from a DOCA repo (added if none configured).
-do_ofed_kmod_pkg() {
-    if [[ -n $FIX_DOCA_URL ]]; then
-        # Own list/keyring names: don't touch a DOCA repo that is already configured
-        add_doca_repo "$FIX_DOCA_URL" "/etc/apt/sources.list.d/doca-$FIX_DOCA_REL.list" "/usr/share/keyrings/doca-$FIX_DOCA_REL-archive-keyring.gpg"
-    else
-        apt_update
-    fi
-    local v=$OFED_UTILS_VER
-    if [[ -n $v ]]; then
-        repo_has_version mlnx-ofed-kernel-dkms "$v" \
-            || die "mlnx-ofed-kernel-dkms $v (matching your installed OFED userspace) isn't available from the configured repos. Not installing a different version: pass --doca-repo <release> for the DOCA release your OFED came from"
-        apt_install --allow-downgrades --reinstall "mlnx-ofed-kernel-dkms=$v" || true   # a failed build is reported below
-    else
-        apt_install --reinstall mlnx-ofed-kernel-dkms || true
-    fi
-    hold mlnx-ofed-kernel-dkms
-    [[ $(ib_core_file) == */@(updates|extra)/* ]] || dkms autoinstall -k "$KVER" || true
-    if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
-        local log; log=$(dkms_log mlnx-ofed-kernel)
-        [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
-        die "OFED's ib_core still isn't built for $KVER. $(ofed_kmod_reason) The half-configured mlnx-ofed-kernel-dkms package is recorded: 'install-deps.sh --uninstall' removes it again. Alternatives: boot a kernel this OFED supports${OFED_BUILT_FOR:+ (e.g. $OFED_BUILT_FOR, which it was built for)}, or move to a newer DOCA-OFED"
-    fi
-    # The DKMS postinst builds for every kernel with headers installed. If one of them fails (an older
-    # OFED vs. a newer kernel), dpkg leaves the package half-configured and apt keeps erroring.
-    if ! pkg_installed mlnx-ofed-kernel-dkms; then
-        local bad
-        bad=$(dkms status mlnx-ofed-kernel 2>/dev/null | grep -v ': installed' | sed -nE 's|^[^,]+, ([^,]+),.*|\1|p' | paste -sd' ' || true)
-        warn "OFED's modules were built for $KVER, but the build failed for other installed kernel(s): ${bad:-see dkms status}. dpkg marks mlnx-ofed-kernel-dkms half-configured, so apt reports errors until that's fixed: if you don't boot those kernels, remove their headers (apt purge linux-headers-<kernel>) and run 'dpkg --configure -a'; otherwise move to a DOCA-OFED that supports them"
-    fi
-    warn "OFED ${OFED_UTILS_VER%%.OFED*} is now built for $KVER only as far as newer kernels allow: a kernel update it doesn't support (e.g. OFED 24.10 doesn't build for Ubuntu 6.8.0-151) leaves the NIC on inbox drivers after reboot. Hold the kernel (apt-mark hold linux-generic linux-image-generic linux-headers-generic, or the -hwe-24.04 variants) until you've moved to a DOCA-OFED that supports the newer kernel"
-    do_dkms_rebuild
-    do_initramfs
-}
-
-do_ofed_kmods() {
-    local out=/var/log/gpu-direct-tests-dkms-$KVER.log
-    dkms autoinstall -k "$KVER" >"$out" 2>&1 || warn "dkms autoinstall reported errors (output: $out)"
-    if [[ $(ib_core_file) != */@(updates|extra)/* ]]; then
-        local log; log=$(dkms_log mlnx-ofed-kernel)
-        tail -15 "$out" | sed 's/^/      /'
-        [[ -n $log ]] && { echo "      --- $log:"; tail -15 "$log" | sed 's/^/      /'; }
-        die "OFED's ib_core still isn't installed for $KVER. $(ofed_kmod_reason)"
-    fi
-    do_dkms_rebuild
-    do_initramfs
-}
-
-do_rdma() {
-    apt_update
-    apt_install "${RDMA_MISSING[@]}"
-}
-
-do_driver() {
-    apt_update
-    if (( DRIVER_BRANCH >= 590 )); then
-        # Newer branches: a pinning package selects the branch for the 'nvidia-open' metapackage
-        apt_install "nvidia-driver-pinning-$DRIVER_BRANCH"
-        APT_UPDATED=0; apt_update
-        apt_install nvidia-open
-    else
-        apt_install "nvidia-open-$DRIVER_BRANCH"
-    fi
-    local drv; drv=$(installed_matching 'nvidia-dkms-*' | head -1)
-    [[ -n $drv ]] && hold "$drv"
-    NEED_REBOOT=1
-}
-
-do_cuda() {
-    apt_update
-    apt-cache show "cuda-toolkit-$CUDA_VERSION" >/dev/null 2>&1 || die "cuda-toolkit-$CUDA_VERSION not in the CUDA repo (see --cuda)"
-    apt_install "${CUDA_PKGS[@]}" \
-        || die "CUDA/GDS install failed. nvidia-fs-dkms needs the driver's DKMS sources; see /var/lib/dkms/nvidia-fs/*/build/make.log or /var/lib/dkms/nvidia-fs/*/$KVER/*/log/make.log"
-    hold nvidia-fs nvidia-fs-dkms
-}
-
-do_cuda_profile() {
-    write_file /etc/profile.d/cuda.sh <<'EOF'
-# Added by gpu-direct-tests/install-deps.sh
-export CUDA_HOME=/usr/local/cuda
-case ":$PATH:" in *:/usr/local/cuda/bin:*) ;; *) export PATH=/usr/local/cuda/bin:/usr/local/cuda/gds/tools:$PATH ;; esac
-EOF
-}
-
-# Recompile a DKMS module for a kernel and install it. "dkms install --force" alone only
-# reinstalls the module DKMS built before (e.g. before OFED was installed): it doesn't compile.
-# Versions of DKMS module $1 to rebuild for kernel $2: those installed for it, else every
-# registered one (e.g. a new kernel it isn't built for yet)
-dkms_versions() {
-    local v
-    v=$(dkms status "$1" -k "$2" 2>/dev/null | grep -E ': installed' | sed -nE "s|^$1/([^,:]+)[,:].*|\1|p" | sort -u || true)
-    [[ -n $v ]] || v=$(dkms status "$1" 2>/dev/null | sed -nE "s|^$1/([^,:]+)[,:].*|\1|p" | sort -u || true)
-    [[ -n $v ]] && printf '%s\n' "$v"
-    return 0
-}
-dkms_rebuild() { dkms build --force "$1" -k "$2" && dkms install --force "$1" -k "$2"; }
-do_dkms_rebuild() {
-    local mod mv n=0 built=0
-    for mod in nvidia nvidia-fs; do
-        while read -r mv; do
-            [[ -z $mv ]] && continue
-            info "dkms build --force + install --force $mod/$mv -k $KVER"
-            if dkms_rebuild "$mod/$mv" "$KVER"; then
-                [[ $mod == nvidia ]] && built=1
-            else
-                warn "DKMS rebuild of $mod/$mv failed"
-            fi
-            n=$((n + 1))
-        done < <(dkms_versions "$mod" "$KVER")
-    done
-    [[ $n -gt 0 ]] && record "DKMS_REBUILT $KVER"
-    # Which nvidia-peermem build this produced, so a later run can tell that this exact build
-    # still fails to load (another rebuild won't help) from a new one (driver upgraded since)
-    # (only if the nvidia build succeeded: otherwise the module on disk is the old one)
-    if [[ $built -eq 1 ]]; then
-        mkdir -p "$STATE_DIR"; peermem_build_fp >"$STATE_DIR/peermem-built-$KVER" 2>/dev/null || true
-    else
-        rm -f "$STATE_DIR/peermem-built-$KVER"
-    fi
-    DKMS_REBUILT_NOW=$built
-    [[ $n -gt 0 ]] || warn "No nvidia / nvidia-fs DKMS modules found to rebuild (dkms status): if the driver isn't DKMS-built, reinstall it after OFED"
-    NEED_REBOOT=1
-}
-
-do_nccl() {
-    apt_update
-    local major=${CUDA_DOT%%.*} v
-    v=$(apt-cache madison libnccl-dev | awk -v c="+cuda$CUDA_DOT" '{gsub(/ /,"",$3)} substr($3, length($3)-length(c)+1) == c {print $3; exit}')
-    [[ -z $v ]] && v=$(apt-cache madison libnccl-dev | awk -v c="+cuda$major." 'index($3, c) {print $3; exit}')
-    [[ -n $v ]] || die "No libnccl-dev for CUDA $major.x in the CUDA repo"
-    apt_install "libnccl2=$v" "libnccl-dev=$v"
-    hold libnccl2 libnccl-dev
-    info "NCCL $v"
-}
-
-git_checkout() {  # url dir ref
-    track_dir "$SRC_DIR"
-    if [[ -d $2/.git ]]; then
-        git -C "$2" fetch --tags --quiet origin
-    else
-        mkdir -p "$(dirname "$2")"
-        git clone --quiet "$1" "$2"
-    fi
-    git -C "$2" checkout --quiet "$3"
-    git -C "$2" clean -fdxq
-}
-
-do_perftest() {
-    [[ -f $CUDA_HOME/include/cuda.h ]] || die "$CUDA_HOME/include/cuda.h missing: install CUDA first"
-    git_checkout https://github.com/linux-rdma/perftest "$SRC_DIR/perftest" "$PERFTEST_REF"
-    (
-        cd "$SRC_DIR/perftest"
-        ./autogen.sh >/dev/null 2>&1
-        ./configure --prefix=/usr/local CUDA_H_PATH="$CUDA_HOME/include/cuda.h" >configure.out 2>&1 \
-            || { tail -30 configure.out; exit 1; }
-        make -j"$(nproc)" >make.out 2>&1 || { tail -30 make.out; exit 1; }
-        rm -rf stage
-        make install DESTDIR="$PWD/stage" >/dev/null
-    ) || die "perftest build failed (see $SRC_DIR/perftest)"
-    # Install from the staging dir file by file, so each file is recorded (and backed up if it existed)
-    local rel f
-    mapfile -t rel < <(cd "$SRC_DIR/perftest/stage" && find . -type f -o -type l)
-    for f in "${rel[@]}"; do
-        f=${f#.}
-        track_file "$f"
-        mkdir -p "$(dirname "$f")"
-        cp -a "$SRC_DIR/perftest/stage$f" "$f"
-    done
-    perftest_has_cuda /usr/local/bin/ib_write_bw \
-        || die "perftest built without CUDA support: check $SRC_DIR/perftest/configure.out"
-    if grep -q -- '--use_cuda_dmabuf' <<<"$(perftest_help /usr/local/bin/ib_write_bw)"; then
-        info "/usr/local/bin/ib_write_bw has --use_cuda and --use_cuda_dmabuf"
-    else
-        warn "perftest built without --use_cuda_dmabuf (rdma-core lacks ibv_reg_dmabuf_mr?)"
-    fi
-    [[ $(command -v ib_write_bw) == /usr/local/bin/ib_write_bw ]] \
-        || warn "'ib_write_bw' on PATH is $(command -v ib_write_bw), not the CUDA build in /usr/local/bin"
-}
-
-do_nccl_tests() {
-    git_checkout https://github.com/NVIDIA/nccl-tests "$SRC_DIR/nccl-tests" "$NCCL_TESTS_REF"
-    make -C "$SRC_DIR/nccl-tests" -j"$(nproc)" CUDA_HOME="$CUDA_HOME" NCCL_HOME=/usr >"$SRC_DIR/nccl-tests.make.out" 2>&1 \
-        || { tail -30 "$SRC_DIR/nccl-tests.make.out"; die "nccl-tests build failed (see $SRC_DIR/nccl-tests.make.out)"; }
-    local b
-    for b in "$SRC_DIR"/nccl-tests/build/*_perf; do
-        track_file "/usr/local/bin/${b##*/}"
-        ln -sf "$b" /usr/local/bin/
-    done
-}
-
-do_modules_load() { printf '%s\n' "$MODS_CONTENT" | write_file /etc/modules-load.d/gpudirect.conf; }
-do_cufile() {
-    local new
-    if [[ ! -f $CUFILE_JSON ]]; then warn "$CUFILE_JSON not found after the GDS install: not configured"; return 0; fi
-    RDMA_IPS=$(rdma_ipv4s) WEKA_NETS=$(weka_nets) WEKA_BACKENDS=$(weka_backends)
-    cufile_wanted || { warn "${CUFILE_WHY[*]}"; return 0; }
-    [[ ${#CUFILE_SET[@]} -gt 0 ]] || return 0
-    new=$(python3 "$CUFILE_PY" set "$CUFILE_JSON" "${CUFILE_SET[@]}") || { warn "Could not edit $CUFILE_JSON"; return 0; }
-    printf '%s\n' "$new" | write_file "$CUFILE_JSON"
-    info "$CUFILE_JSON: $(printf '%s; ' "${CUFILE_WHY[@]}" | sed 's/; $//')"
-    [[ -z $CUFILE_WANT ]] && warn "cufile.json rdma_dev_addr_list not set: $(cufile_none_why)"
-    return 0
-}
-do_memlock()      { printf '%s\n' "$MEMLOCK_CONTENT" | write_file /etc/security/limits.d/90-memlock.conf; }
-do_persistenced() {
-    if systemctl enable nvidia-persistenced >/dev/null 2>&1; then
-        record "SERVICE_ENABLED nvidia-persistenced"
-    else
-        warn "Could not enable nvidia-persistenced"
-    fi
-}
-
-do_iommu_pt() {
-    # A drop-in: read after /etc/default/grub and the cloud-image drop-ins (e.g. 50-cloudimg-settings.cfg),
-    # so it works even where those override GRUB_CMDLINE_LINUX_DEFAULT. Remove the file to undo.
-    write_file /etc/default/grub.d/99-gpudirect-iommu.cfg <<'EOF'
-# Added by gpu-direct-tests/install-deps.sh: IOMMU passthrough for GPUDirect RDMA / GDS
-GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT iommu=pt"
-EOF
-    update-grub
-    grep -q 'iommu=pt' /boot/grub/grub.cfg || warn "iommu=pt not found in /boot/grub/grub.cfg after update-grub: check your boot loader setup"
-    NEED_REBOOT=1
-}
-
 start_recording "${ORIG_ARGS[@]}"
 trap finish_recording EXIT
 for i in "${!PLAN_FN[@]}"; do
@@ -1898,4 +1766,12 @@ elif [[ $NEED_REBOOT -eq 1 ]]; then
 else
     echo "    Next:"
 fi
-echo "      sudo $SELF_DIR/gdcheck.sh -m /mnt/weka/<dir>"
+if [[ -n ${GPUDIRECT_PY:-} ]]; then   # run with uv: gdcheck sits next to this venv's python
+    if [[ -x ${GPUDIRECT_PY%/*}/gdcheck ]]; then
+        echo "      sudo ${GPUDIRECT_PY%/*}/gdcheck -m /mnt/weka/<dir>"
+    else
+        echo "      sudo \"\$(command -v uvx)\" --from git+https://github.com/jovial/gpu-direct-tests gdcheck -m /mnt/weka/<dir>"
+    fi
+else
+    echo "      sudo $SELF_DIR/gdcheck.sh -m /mnt/weka/<dir>"
+fi

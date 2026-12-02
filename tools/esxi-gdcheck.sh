@@ -18,12 +18,13 @@
 #
 # It only reads: it changes nothing on the host.
 #
-# Usage: copy this script and ../gdcheck.sh (for the redactor) to the host, then
+# Usage: copy this script and ../src/gpudirect/redact.py (the redactor) to the host, then
 #   sh esxi-gdcheck.sh [--vm NAME] [--no-redact] [--logdir DIR]
 #
 # Writes logs to ./esxi-gdcheck-<host>-<time>/ and a .tgz next to it to send for support.
-# The .tgz is redacted by default with gdcheck.sh's redactor (needs gdcheck.sh next to this
-# script, or --gdcheck PATH); if it can't redact, it makes no bundle and exits 3.
+# The .tgz is redacted by default with gdcheck's redactor, redact.py (next to this script, in
+# ../src/gpudirect/ when run from a clone, or --redactor PATH; it runs with the host's python3);
+# if it can't redact, it makes no bundle and exits 3.
 #
 # Exit status: 0 = no failures, 1 = at least one FAIL, 2 = usage error, 3 = no bundle.
 
@@ -35,7 +36,7 @@ SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 VM=""
 REDACT=1
 LOGDIR=""
-GDCHECK=""
+REDACTOR=""
 
 usage() {
     cat <<EOF
@@ -44,8 +45,8 @@ Usage: sh $PROG [options]          (in the ESXi shell, as root)
   --vm NAME        Only check this VM (default: every VM with a vGPU or passthrough device)
   --logdir DIR     Where to write logs (default: ./esxi-gdcheck-<host>-<time>)
   --no-redact      Don't redact the support bundle (.tgz)
-  --gdcheck PATH   gdcheck.sh to take the redactor from (default: next to this script,
-                   then its parent directory)
+  --redactor PATH  redact.py to redact with (default: next to this script, then
+                   ../src/gpudirect/redact.py)
   -h, --help       This help
 EOF
 }
@@ -55,7 +56,7 @@ while [ $# -gt 0 ]; do
         --vm)        [ $# -ge 2 ] || { usage >&2; exit 2; }; VM=$2; shift 2 ;;
         --logdir)    [ $# -ge 2 ] || { usage >&2; exit 2; }; LOGDIR=$2; shift 2 ;;
         --no-redact) REDACT=0; shift ;;
-        --gdcheck)   [ $# -ge 2 ] || { usage >&2; exit 2; }; GDCHECK=$2; shift 2 ;;
+        --redactor)  [ $# -ge 2 ] || { usage >&2; exit 2; }; REDACTOR=$2; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -352,14 +353,17 @@ parent=$(dirname "$LOGDIR"); base=$(basename "$LOGDIR")
 STAGE=$(mktemp -d 2>/dev/null || { d=/tmp/esxi-gdcheck.$$; mkdir -m 700 "$d" && echo "$d"; }) \
     || bundle_error "couldn't create a temporary directory"
 if [ $REDACT -eq 1 ]; then
-    for g in "$GDCHECK" "$SELF_DIR/gdcheck.sh" "$SELF_DIR/../gdcheck.sh"; do
-        [ -n "$g" ] && [ -r "$g" ] && { GDCHECK=$g; break; }
-    done
-    [ -r "$GDCHECK" ] || bundle_error "gdcheck.sh (for its redactor) not found next to this script" \
-        "Copy gdcheck.sh here, pass --gdcheck PATH, or re-run with --no-redact"
+    if [ -n "$REDACTOR" ]; then   # given: that one or nothing
+        [ -r "$REDACTOR" ] || bundle_error "--redactor $REDACTOR can't be read"
+    else   # next to this script; in a clone, src/gpudirect/; installed (uv), the package's
+        for g in "$SELF_DIR/redact.py" "$SELF_DIR/../src/gpudirect/redact.py" "$SELF_DIR/../../redact.py"; do
+            [ -r "$g" ] && { REDACTOR=$g; break; }
+        done
+        [ -n "$REDACTOR" ] || bundle_error "the redactor (redact.py) not found next to this script" \
+            "Copy src/gpudirect/redact.py from gpu-direct-tests here, pass --redactor PATH, or re-run with --no-redact"
+    fi
     PY=$(command -v python3 || command -v python) || bundle_error "no python on this host to run the redactor" "Re-run with --no-redact"
-    sed -n '/^cat >"\$REDACT_PY" <<'"'"'PYEOF'"'"'$/,/^PYEOF$/p' "$GDCHECK" | sed '1d;$d' >"$LOGDIR/redact.py"
-    [ -s "$LOGDIR/redact.py" ] || bundle_error "couldn't extract the redactor from $GDCHECK"
+    cp "$REDACTOR" "$LOGDIR/redact.py" || bundle_error "couldn't copy the redactor to $LOGDIR"
     # VM names are identifying too: redact them like hostnames
     set -- "self=$HOST" "host=$(hostname 2>/dev/null)" "domain=$(hostname -d 2>/dev/null)"
     while IFS= read -r n; do [ -n "$n" ] && set -- "$@" "host=$n"; done <"$NAMES"   # not a pipe: keeps set --

@@ -12,7 +12,8 @@ actually work on a GPU node, with a tick or cross per check.
 | [`tools/gdr-perftest-2node.sh`](tools/gdr-perftest-2node.sh) | GPU↔GPU RDMA bandwidth between two nodes vs a host-memory baseline |
 | [`tools/peermem-check.sh`](tools/peermem-check.sh) | Why `nvidia_peermem` won't load: compares the symbol version it expects with what the installed OFED `ib_core` exports, the OFED `Module.symvers` NVIDIA's build uses, and the `ib_core` in the initramfs. Says whether a DKMS rebuild will help; `--fix` repairs a stale `Module.symvers` and rebuilds |
 | [`tools/gds-bench.sh`](tools/gds-bench.sh) | gdsio sweep on Weka: GDS vs CPU bounce buffer, CSV output |
-| [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy / set `rdma_dev_addr_list` and `fs.weka.rdma_write_support` keeping comments |
+| [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy / set `rdma_dev_addr_list` and `fs.weka.rdma_write_support` keeping comments (same as `python3 -m gpudirect.cufile`) |
+| [`src/gpudirect/`](src/gpudirect) | Python helpers the scripts call (stdlib only): module symbol versions (`kmod`), `cufile.json` (`cufile`), NIC address choice for cuFile (`netsel`), the support-bundle redactor (`redact`). See [CLAUDE.md](CLAUDE.md) for what goes where |
 | [`examples/cufile.json.weka-snippet`](examples/cufile.json.weka-snippet) | cuFile settings needed for Weka |
 | [`docs/weka-gds-setup.md`](docs/weka-gds-setup.md) | Creating Weka filesystems and mounting clients in DPDK mode, configuring GDS |
 | [`docs/vm-gdr.md`](docs/vm-gdr.md) | GPUDirect RDMA in VMs: running the VM test, hypervisor requirements, OpenStack notes |
@@ -45,9 +46,15 @@ the module that fails is the one its last rebuild produced.
 I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test files always go in a new
 `gdcheck-<host>-<time>-<pid>` directory, removed afterwards unless `--keep`.
 
+Without a clone, with [uv](https://docs.astral.sh/uv/): `uvx --from git+https://github.com/jovial/gpu-direct-tests gdcheck`
+(also `gpudirect-install-deps`, `peermem-check`, `esxi-gdcheck`, `gdr-vm-test`,
+`gdr-perftest-2node`, `gds-bench`). For root: `sudo "$(command -v uvx)" --from ... gdcheck`.
+The scripts need `python3` (3.8 or later; stock on Ubuntu 24.04) for their helpers.
+
 Between two VMs: `tools/gdr-vm-test.sh --peer <other-vm>` (see [docs/vm-gdr.md](docs/vm-gdr.md)).
 
-VMware ESXi host side: copy `tools/esxi-gdcheck.sh` and `gdcheck.sh` to the host and run
+VMware ESXi host side: copy `tools/esxi-gdcheck.sh` and `src/gpudirect/redact.py` (its redactor)
+to the same directory on the host and run
 `sh esxi-gdcheck.sh [--vm NAME]` in the ESXi shell. It reads (never changes) the vGPU Manager,
 graphics mode, PCIe placement, ATS and each GPU VM's vGPU profile and P2P settings, and makes a
 redacted bundle the same way as `gdcheck.sh`. See [docs/blockers.md](docs/blockers.md#nvidia-vgpu).
@@ -174,3 +181,14 @@ these except the Weka client (mounting from the backends installs it). Manual pe
   best-effort. `gdscheck`'s `WekaFS : Supported` line and the strict gdsio run are the checks that count.
 - Developed without access to an L40S/Weka node. Parsers were tested against sample
   output, but expect to tweak them on the first real run. Logs show the raw output.
+
+## Development
+
+Bash scripts do the system work; parsing and decisions are in the Python package `src/gpudirect/`
+(stdlib only). [CLAUDE.md](CLAUDE.md) describes the split and the conventions.
+
+```bash
+uv run pytest                                      # Python modules
+tests/bats/run.sh                                  # the bash scripts (bats; fetched if not installed)
+uv run ruff check . && uv run ruff format --check .
+```

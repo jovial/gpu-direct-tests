@@ -17,6 +17,8 @@ Each `gdcheck.sh` failure prints a hint pointing to one of these.
 | dmesg: `nvidia_peermem: disagrees about version of symbol ib_register_peer_memory_client` | nvidia_peermem was built before OFED, or against a different OFED version than the one loaded | `install-deps.sh` (plans the rebuild), or `dkms build --force nvidia/<ver> -k $(uname -r)` then `dkms install --force nvidia/<ver> -k $(uname -r)` (`install --force` alone reinstalls the old build without compiling), then `modprobe nvidia_peermem`. `tools/peermem-check.sh` shows which case it is. The peer-memory API may be exported by `ib_uverbs` rather than `ib_core` |
 | perftest: `DMA-BUF is not supported on this GPU` | CUDA doesn't offer DMA-BUF for this GPU (typical for [vGPU](#nvidia-vgpu)) | Use `nvidia_peermem` |
 | dmesg: `nvfs_pin_gpu_pages ... Error ret -22 invoking nvidia_p2p_get_pages_persistent`; cuFile: `nvfs internal driver error` | The NVIDIA driver refuses to pin GPU memory for P2P, so no GDS I/O can work | On a [vGPU](#nvidia-vgpu): host side. Otherwise: BAR1 size, nvidia-fs built for this driver |
+| dmesg: `NVRM: ... Unsupported ROUTE_TO_PHYSICAL control 0x20803404 was called on vGPU guest`; perftest: `Couldn't allocate MR with error=14` | The vGPU guest driver forwards P2P pinning to the host's vGPU Manager, which refuses it | [vGPU](#nvidia-vgpu): needs host-side support for this profile, or full GPU passthrough |
+| gdscheck: `WekaFS: Unsupported`, `rdma_dev_addr_list` empty, and the RDMA NICs have no IPv4 address in `ip addr` | Weka client in DPDK mode: its IPs live inside Weka, but cuFile finds RDMA NICs by OS address | Give each Weka NIC an OS address on Weka's data network, then `install-deps.sh` fills in `rdma_dev_addr_list` |
 | `nvidia_peermem` fails even with DOCA-OFED installed | Ubuntu's prebuilt signed driver modules (`linux-modules-nvidia-*`) were built against the inbox `ib_core` | Use the DKMS driver (`nvidia-dkms-<ver>-server-open`) so it rebuilds against OFED |
 | Low GDR bandwidth, works | GPU and NIC on different sockets (`SYS`/`NODE`), or ACS on | Use the nearest NIC; disable ACS |
 | cuFile errors registering buffers | memlock limit | `memlock unlimited` |
@@ -88,7 +90,8 @@ It isn't a passed-through PCIe device, so the guest can't set up GPUDirect alone
 - Check the NVIDIA vGPU release notes and user guide for your vGPU branch (search for
   "GPUDirect") for supported hypervisors, profiles and GPUs. Compute (`-C`) profiles and
   whole-GPU profiles are the likeliest to be supported.
-- Host side: `tools/esxi-gdcheck.sh` (run on the ESXi host) reports the vGPU Manager
+- Host side: `tools/esxi-gdcheck.sh` (copy it to the ESXi host with `src/gpudirect/redact.py`
+  and run it there) reports the vGPU Manager
   version, the VM's vGPU profile, and the VM's P2P/passthrough settings.
 
 Quick test from the guest, once `nvidia_peermem` loads: `gdcheck.sh` keeps it loaded for its

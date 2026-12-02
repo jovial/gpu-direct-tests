@@ -12,13 +12,37 @@ set -o pipefail
 
 DIR="" GPU=0 SIZE=2G THREADS="1 4 8 16" IOS="128K 1M 4M" STRICT=0
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+SELF_DIR=$(dirname "$(readlink -f "$0")")
+# Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
+# the current directory gets imported (these scripts run as root). From a clone, our src/ goes first
+# on sys.path. The installed console scripts set GPUDIRECT_PY to their venv's python, which has the
+# package already, and GPUDIRECT_SRC to "".
+GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/../src}
+gpy() {
+    "${GPUDIRECT_PY:-python3}" -I -c 'import runpy, sys
+src = sys.argv.pop(1)
+if src:
+    sys.path.insert(0, src)
+runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@"
+}
+# Without the helpers, checks would give wrong answers rather than errors: stop instead
+gpy_check() {
+    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "${0##*/}: needs python3" >&2; exit 2; }
+    [[ -z $GPUDIRECT_SRC || -f $GPUDIRECT_SRC/gpudirect/__init__.py ]] || {
+        echo "${0##*/}: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
+             "gpu-direct-tests clone (it needs src/ there), or install it with uv (see README.md)" >&2
+        exit 2
+    }
+}
+# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
+need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -D) DIR=$2; shift 2 ;;
-        -g) GPU=$2; shift 2 ;;
-        -s) SIZE=$2; shift 2 ;;
-        -t) THREADS=$2; shift 2 ;;
-        -i) IOS=$2; shift 2 ;;
+        -D) need_arg "$@"; DIR=$2; shift 2 ;;
+        -g) need_arg "$@"; GPU=$2; shift 2 ;;
+        -s) need_arg "$@"; SIZE=$2; shift 2 ;;
+        -t) need_arg "$@"; THREADS=$2; shift 2 ;;
+        -i) need_arg "$@"; IOS=$2; shift 2 ;;
         --strict) STRICT=1; shift ;;
         *) sed -n '2,8p' "$0"; exit 2 ;;
     esac
@@ -31,7 +55,8 @@ if [[ $STRICT -eq 1 ]]; then
     src=${CUFILE_ENV_PATH_JSON:-/etc/cufile.json}
     tmp=$(mktemp --suffix=.json)
     # comment-aware parse, force allow_compat_mode=false
-    python3 "$(dirname "$0")/cufile-tool.py" strict "$src" "$tmp" "${TMPDIR:-/tmp}" || exit 1
+    gpy_check
+    gpy gpudirect.cufile strict "$src" "$tmp" "${TMPDIR:-/tmp}" || exit 1
     export CUFILE_ENV_PATH_JSON=$tmp
 fi
 

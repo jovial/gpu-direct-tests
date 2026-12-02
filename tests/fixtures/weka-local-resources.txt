@@ -1,0 +1,14 @@
+ROLES       NODE ID  CORE ID
+MANAGEMENT  0         <auto>
+FRONTEND    1         <auto>
+FRONTEND    2         <auto>
+
+NET DEVICE  IDENTIFIER    DEFAULT GATEWAY  IPS           NETMASK  NETWORK LABEL  VLAN
+ens65       0000:03:01.0  10.99.1.254     10.99.1.94        24
+ens66       0000:03:02.0  10.99.1.254     10.99.1.243       24
+
+Allow Protocols         false
+Bandwidth               <auto>
+Base Port               14000
+Management IPs          10.99.1.165
+Mode                    CLIENT

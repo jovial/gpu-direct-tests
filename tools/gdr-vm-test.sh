@@ -241,26 +241,28 @@ case ${1:-} in
 esac
 
 # ------------------------------------------------------------ arguments ---
+# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
+need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --peer)      PEER=$2; shift 2 ;;
-        --peer-addr) PEER_ADDR=$2; shift 2 ;;
-        -d|--dev)    DEV=$2; shift 2 ;;
-        --peer-dev)  PEER_DEV=$2; shift 2 ;;
-        -g|--gpu)    GPU=$2; shift 2 ;;
-        --peer-gpu)  PEER_GPU=$2; shift 2 ;;
-        -x|--gid)    GID=$2; shift 2 ;;
-        --peer-gid)  PEER_GID=$2; shift 2 ;;
-        --mode)      MODE=$2; shift 2 ;;
-        -s)          VSIZE=$2; shift 2 ;;
-        -n)          ITERS=$2; shift 2 ;;
-        --bw-size)   BW_SIZE=$2; shift 2 ;;
-        -D)          BW_DUR=$2; shift 2 ;;
-        -p)          PORT=$2; shift 2 ;;
+        --peer)      need_arg "$@"; PEER=$2; shift 2 ;;
+        --peer-addr) need_arg "$@"; PEER_ADDR=$2; shift 2 ;;
+        -d|--dev)    need_arg "$@"; DEV=$2; shift 2 ;;
+        --peer-dev)  need_arg "$@"; PEER_DEV=$2; shift 2 ;;
+        -g|--gpu)    need_arg "$@"; GPU=$2; shift 2 ;;
+        --peer-gpu)  need_arg "$@"; PEER_GPU=$2; shift 2 ;;
+        -x|--gid)    need_arg "$@"; GID=$2; shift 2 ;;
+        --peer-gid)  need_arg "$@"; PEER_GID=$2; shift 2 ;;
+        --mode)      need_arg "$@"; MODE=$2; shift 2 ;;
+        -s)          need_arg "$@"; VSIZE=$2; shift 2 ;;
+        -n)          need_arg "$@"; ITERS=$2; shift 2 ;;
+        --bw-size)   need_arg "$@"; BW_SIZE=$2; shift 2 ;;
+        -D)          need_arg "$@"; BW_DUR=$2; shift 2 ;;
+        -p)          need_arg "$@"; PORT=$2; shift 2 ;;
         --no-verify) DO_VERIFY=0; shift ;;
         --no-bw)     DO_BW=0; shift ;;
-        --ssh-opt)   SSH_OPTS+=("$2"); shift 2 ;;
-        --logdir)    LOGDIR=$2; shift 2 ;;
+        --ssh-opt)   need_arg "$@"; SSH_OPTS+=("$2"); shift 2 ;;
+        --logdir)    need_arg "$@"; LOGDIR=$2; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac

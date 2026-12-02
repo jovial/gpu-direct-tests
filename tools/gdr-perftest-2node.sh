@@ -24,13 +24,15 @@ SERVER=""
 if [[ $ROLE == client ]]; then SERVER=${1:-}; shift || true; fi
 DEV=mlx5_0 GPU=0 GID="" DMABUF=0 SIZE=1048576 PORT=18600
 
+# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
+need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -d) DEV=$2; shift 2 ;;
-        -g) GPU=$2; shift 2 ;;
-        -x) GID=$2; shift 2 ;;
-        -s) SIZE=$2; shift 2 ;;
-        -p) PORT=$2; shift 2 ;;
+        -d) need_arg "$@"; DEV=$2; shift 2 ;;
+        -g) need_arg "$@"; GPU=$2; shift 2 ;;
+        -x) need_arg "$@"; GID=$2; shift 2 ;;
+        -s) need_arg "$@"; SIZE=$2; shift 2 ;;
+        -p) need_arg "$@"; PORT=$2; shift 2 ;;
         --dmabuf) DMABUF=1; shift ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac

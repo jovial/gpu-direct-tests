@@ -1,0 +1,60 @@
+{
+    // Test fixture shaped like the cufile.json libcufile installs: comments, an empty
+    // rdma_dev_addr_list, Weka writes off, and other file systems with look-alike keys.
+    "logging": {
+        // log directory, if not enabled will create log file under current working directory
+        //"dir": "/home/<xxxx>",
+        "level": "ERROR"
+    },
+
+    "profile": {
+        "nvtx": false,
+        "cufile_stats": 0
+    },
+
+    "properties": {
+        "max_direct_io_size_kb": 16384,
+        "max_device_cache_size_kb": 131072,
+        "max_device_pinned_mem_size_kb": 33554432,
+        "use_poll_mode": false,
+        "poll_mode_max_size_kb": 4,
+        "allow_compat_mode": true,
+        "gds_rdma_write_support": true,
+        "gds_rdma_read_support": true,
+        // client-side rdma addr list for user-space file-systems (e.g ["10.0.1.0", "10.0.2.0"])
+        "rdma_dev_addr_list": [ ],
+        "rdma_load_balancing_policy": "RoundRobin",
+        /* per-IO decision: "rdma_dynamic_routing": true */
+        "rdma_dynamic_routing": false
+    },
+
+    "fs": {
+        "generic": {
+            "posix_unaligned_writes": false
+        },
+        "beegfs": {
+            "posix_gds_min_kb": 0
+            // "rdma_dev_addr_list" : ["10.0.5.40", "10.0.5.42"]
+        },
+        "lustre": {
+            "posix_gds_min_kb": 0
+        },
+        "nfs": {
+            "rdma_write_support": false
+        },
+        "gpfs": {
+            "gds_write_support": false,
+            "gds_async_support": true
+        },
+        "weka": {
+            // enable/disable WekaFs rdma write
+            "rdma_write_support" : false
+        }
+    },
+
+    "denylist": {
+        "drivers": [ ],
+        // specify list of file-systems to prevent IO using cuFile (e.g ["lustre", "wekafs"])
+        "filesystems": [ ]
+    }
+}

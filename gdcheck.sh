@@ -11,7 +11,7 @@
 #              3 = the support bundle (.tgz) couldn't be made (e.g. redaction failed).
 # Run as root for full coverage (ACS / lspci capabilities, nvidia-fs stats).
 #
-# Single self-contained file so it can be scp'd to any node.
+# Needs the rest of the clone (src/ holds its Python helpers): copy the whole directory to a node.
 # Keep this script's commands out of shell history, even where the environment turns history
 # on for non-interactive shells (BASH_ENV, exported SHELLOPTS), here and in child shells
 set +o history; unset HISTFILE BASH_ENV ENV; trap - DEBUG
@@ -21,6 +21,29 @@ export LC_ALL=C
 export CUDA_DEVICE_ORDER=PCI_BUS_ID   # CUDA device N = nvidia-smi GPU N (perftest, gdsio, NCCL)
 
 PROG=${0##*/}
+SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")   # (resolving symlinks)
+
+# Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
+# the current directory gets imported (these scripts run as root). From a clone, our src/ goes first
+# on sys.path. The installed console scripts set GPUDIRECT_PY to their venv's python, which has the
+# package already, and GPUDIRECT_SRC to "".
+GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/src}
+gpy() {
+    "${GPUDIRECT_PY:-python3}" -I -c 'import runpy, sys
+src = sys.argv.pop(1)
+if src:
+    sys.path.insert(0, src)
+runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@"
+}
+# Without the helpers, checks would give wrong answers rather than errors: stop instead
+gpy_check() {
+    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "${0##*/}: needs python3" >&2; exit 2; }
+    [[ -z $GPUDIRECT_SRC || -f $GPUDIRECT_SRC/gpudirect/__init__.py ]] || {
+        echo "${0##*/}: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
+             "gpu-direct-tests clone (it needs src/ there), or install it with uv (see README.md)" >&2
+        exit 2
+    }
+}
 GDCHECK_ARGS="$*"
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
@@ -74,34 +97,8 @@ Environment: CUDA_HOME (default /usr/local/cuda), CUFILE_ENV_PATH_JSON (default 
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -m|--weka-mount) WEKA_MOUNT=$2; shift 2 ;;
-        -g|--gpu)        GPU_ID=$2; shift 2 ;;
-        -d|--rdma-dev)   RDMA_DEV=$2; shift 2 ;;
-        --only)
-            case $2 in
-                gdr) RUN_GDS=0 ;;
-                gds) RUN_GDR=0 ;;
-                *) echo "--only takes gdr or gds" >&2; exit 2 ;;
-            esac
-            shift 2 ;;
-        --no-func)       RUN_FUNC=0; shift ;;
-        --size)          GDSIO_SIZE=$2; shift 2 ;;
-        --io-size)       GDSIO_IO=$2; shift 2 ;;
-        --threads)       GDSIO_THREADS=$2; shift 2 ;;
-        --nccl-tests)    NCCL_TESTS=$2; shift 2 ;;
-        --logdir)        LOGDIR=$2; shift 2 ;;
-        --keep)          KEEP=1; shift ;;
-        --no-redact)     REDACT=0; shift ;;
-        --ascii)         ASCII=1; shift ;;
-        -v|--verbose)    VERBOSE=1; shift ;;
-        -h|--help)       usage; exit 0 ;;
-        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
-    esac
-done
-
 # ----------------------------------------------------------------- output ---
+setup_output() {
 if [[ -t 1 ]]; then
     C_G=$'\e[32m' C_R=$'\e[31m' C_Y=$'\e[33m' C_D=$'\e[2m' C_B=$'\e[1m' C_0=$'\e[0m'
 else
@@ -112,6 +109,7 @@ if [[ $ASCII -eq 1 ]]; then
 else
     S_PASS='✔' S_FAIL='✘' S_WARN='!' S_SKIP='-' S_INFO='i'
 fi
+}
 
 SECTION=""
 RESULTS=()
@@ -224,288 +222,6 @@ cleanup() {
         done <"$LOGDIR/.created-dirs"
     fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
-
-[[ -z $LOGDIR ]] && LOGDIR="./gdcheck-$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$LOGDIR" || { echo "Cannot create log dir $LOGDIR" >&2; exit 2; }
-LOGDIR=$(cd "$LOGDIR" && pwd)
-: >"$LOGDIR/.created-dirs"   # this run's test dirs only: never delete dirs kept by an earlier run
-REPORT="$LOGDIR/gdcheck-report.txt"
-
-# Helper for cufile.json: it allows // comments, so strip them before parsing.
-CUFILE_PY="$LOGDIR/cufile_tool.py"
-cat >"$CUFILE_PY" <<'PYEOF'
-import json, re, sys
-
-def load(path):
-    src = open(path).read()
-    out, i, n, in_str = [], 0, len(src), False
-    while i < n:
-        c = src[i]
-        if in_str:
-            out.append(c)
-            if c == '\\' and i + 1 < n:
-                out.append(src[i + 1]); i += 1
-            elif c == '"':
-                in_str = False
-        elif c == '"':
-            in_str = True; out.append(c)
-        elif src.startswith('//', i):
-            while i < n and src[i] != '\n':
-                i += 1
-            continue
-        elif src.startswith('/*', i):
-            j = src.find('*/', i + 2)
-            i = n if j < 0 else j + 2
-            continue
-        else:
-            out.append(c)
-        i += 1
-    txt = re.sub(r',(\s*[}\]])', r'\1', ''.join(out))
-    return json.loads(txt)
-
-def get(d, *keys, default=None):
-    for k in keys:
-        if not isinstance(d, dict) or k not in d:
-            return default
-        d = d[k]
-    return d
-
-def b(v):
-    return '' if v is None else str(v).lower()
-
-cmd, path = sys.argv[1], sys.argv[2]
-try:
-    cfg = load(path)
-except Exception as e:
-    print("ERROR=%s" % str(e).replace('\n', ' '))
-    sys.exit(1)
-
-if cmd == 'show':
-    p = cfg.get('properties', {})
-    print("allow_compat_mode=%s" % b(p.get('allow_compat_mode')))
-    print("rdma_dev_addr_list=%s" % ','.join(p.get('rdma_dev_addr_list') or []))
-    print("use_poll_mode=%s" % b(p.get('use_poll_mode')))
-    print("max_direct_io_size_kb=%s" % b(p.get('max_direct_io_size_kb')))
-    print("weka_rdma_write_support=%s" % b(get(cfg, 'fs', 'weka', 'rdma_write_support')))
-    print("logging_level=%s" % b(get(cfg, 'logging', 'level')))
-    print("gds_rdma_write_support=%s" % b(get(cfg, 'properties', 'gds_rdma_write_support')))
-elif cmd in ('strict', 'compat'):
-    # strict: compat (POSIX bounce-buffer) fallback disabled, so that a broken GDS path
-    # fails loudly instead of silently running at CPU speed. compat: fallback allowed,
-    # to measure what applications get when GDS doesn't work.
-    out, logdir = sys.argv[3], sys.argv[4]
-    cfg.setdefault('properties', {})['allow_compat_mode'] = (cmd == 'compat')
-    cfg.setdefault('logging', {})
-    cfg['logging']['dir'] = logdir
-    cfg['logging']['level'] = 'INFO'
-    json.dump(cfg, open(out, 'w'), indent=2)
-PYEOF
-
-# Redaction helper for the support bundle: copies the log dir, replacing identifying
-# values with consistent placeholders, and writes placeholder -> original to a map file.
-REDACT_PY="$LOGDIR/redact.py"
-cat >"$REDACT_PY" <<'PYEOF'
-import ipaddress, os, re, sys
-
-# Usage: redact.py SRC DSTPARENT MAPFILE BASENAME [self=H] [host=H] [domain=D] [user=U]...
-# Writes a redacted copy of SRC to DSTPARENT/<redacted BASENAME> and prints that name.
-src, dstparent, mapfile, base = sys.argv[1:5]
-
-# Generic names that are never redacted: as a host/user name they identify nothing, and
-# replacing them would mangle unrelated text (os-release, library paths, product names).
-GENERIC = {'localhost', 'localdomain', 'localhost.localdomain', 'ubuntu', 'debian', 'rocky',
-           'rhel', 'centos', 'fedora', 'almalinux', 'linux', 'weka', 'storage', 'nvidia', 'cuda',
-           'gpu', 'node', 'host', 'admin', 'user', 'test', 'root', 'nobody', 'daemon', 'local',
-           'lib', 'share', 'bin', 'opt', 'data', 'home', 'mnt', 'tmp', 'var', 'usr', 'etc',
-           'cloud-user', 'ec2-user', 'centos', 'rocky', 'none', 'unknown', 'example', 'mellanox'}
-
-words = {'self': [], 'host': [], 'domain': [], 'user': []}
-def add(kind, val):
-    val = val.strip()
-    if len(val) >= 3 and val.lower() not in GENERIC and not val.startswith(('localhost', 'ip6-')) \
-            and val not in words[kind]:
-        words[kind].append(val)
-
-for a in sys.argv[5:]:
-    kind, _, val = a.partition('=')
-    if kind in words:
-        add(kind, val)
-
-# Extra names: the Weka cluster name and anything in /etc/hosts
-try:
-    m = re.search(r'^\s*cluster:\s*(\S+)', open(os.path.join(src, 'diag/weka-status.log')).read(), re.M)
-    if m:
-        add('host', m.group(1))
-except OSError:
-    pass
-try:
-    for line in open('/etc/hosts'):
-        for n in line.split('#')[0].split()[1:]:
-            add('host', n)
-except OSError:
-    pass
-
-maps = {}           # kind -> {original: placeholder}
-def ph(kind, orig, fmt):
-    d = maps.setdefault(kind, {})
-    if orig not in d:
-        d[orig] = fmt(len(d) + 1)
-    return d[orig]
-
-host_fmt = lambda n: 'host%d' % n
-for h in words['self']:          # this node is always host1, whatever order names turn up in
-    ph('host', h, host_fmt)
-
-# ------------------------------------------------------------------- IPv4 ---
-# Placeholders that contain an IPv4 (e.g. '::ffff:10.99.1.5') are wrapped in these
-# until the end of redact(), so the IPv4 rule doesn't redact them a second time.
-P0, P1 = '\ue000', '\ue001'
-
-nets = {}
-def map_v4(s):
-    """Placeholder for dotted-quad s, or None if it isn't an address worth hiding."""
-    try:
-        ip = ipaddress.IPv4Address(s)
-    except ValueError:
-        return None
-    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or s.startswith(('255.', '0.')):
-        return None
-    net, last = s.rsplit('.', 1)     # keep /24 grouping and the host octet
-    if net not in nets:
-        nets[net] = len(nets) + 1
-    new = '10.99.%d.%s' % (nets[net], last)
-    maps.setdefault('ipv4', {})[s] = new
-    return P0 + new + P1
-
-# A dotted quad right after one of these words is a version, not an address
-# ('GDS release version: 1.9.1.3', 'weka CLI: 4.4.10.183', 'v4.2.10.29').
-VERSION_BEFORE = re.compile(r'(?i)\b(?:version|release|ver|rev|cli|firmware|fw|driver|v)\W{0,3}$')
-
-TABLE_HEADER = re.compile(r'[A-Z][A-Z0-9_ /().#-]*')
-def in_version_column(s, start):
-    """True if start is under a 'VERSION' column of an all-caps table header (weka local ps)."""
-    ls = s.rfind('\n', 0, start) + 1
-    col = start - ls
-    for line in reversed(s[max(0, ls - 4000):ls].splitlines()[-20:]):
-        if not TABLE_HEADER.fullmatch(line.strip()):
-            continue
-        m = re.search(r'(?<![A-Z])VERSION(?![A-Z])', line)
-        if m and abs(m.start() - col) <= 2:
-            return True
-    return False
-
-def v4(m):
-    s, start = m.group(0), m.start()
-    if VERSION_BEFORE.search(m.string[max(0, start - 30):start]) or in_version_column(m.string, start):
-        return s
-    return map_v4(s) or s
-
-V4 = r'\d{1,3}(?:\.\d{1,3}){3}'
-def v4_range(m):
-    return '%s-%s' % (map_v4(m.group(1)) or m.group(1), map_v4(m.group(2)) or m.group(2))
-
-# ------------------------------------------------------------------- IPv6 ---
-def v6(m):
-    s = m.group(0)
-    if s.count(':') < 2:
-        return s
-    try:
-        ip = ipaddress.IPv6Address(s)
-    except ValueError:
-        return s
-    if ip.is_loopback or ip.is_unspecified or int(ip) == 0:
-        return s
-    if ip.ipv4_mapped:               # ::ffff:a.b.c.d (RoCE v2 GIDs): same placeholder as the IPv4
-        v = map_v4(str(ip.ipv4_mapped))
-        return '::ffff:' + v if v else s
-    return ph('ipv6', s, lambda n: '2001:db8::%x' % n)
-
-# perftest prints GIDs as 16 decimal bytes: 'GID: 00:00:...:255:255:192:168:01:05'
-def perftest_gid(m):
-    b = [int(x) for x in m.group(2).split(':')]
-    if any(x > 255 for x in b):
-        return m.group(0)
-    if b[:10] == [0] * 10 and b[10:12] == [255, 255]:      # RoCE v2: IPv4-mapped
-        v = map_v4('.'.join(map(str, b[12:])))
-        if not v:
-            return m.group(0)
-        v = v.strip(P0 + P1)
-        return m.group(1) + ':'.join('%02d' % x for x in b[:12] + [int(x) for x in v.split('.')])
-    if not any(b):
-        return m.group(0)
-    return m.group(1) + ph('gid', m.group(2), lambda n: 'GID-%d' % n)
-
-NOT_A_SERIAL = re.compile(r'(?i)^(?:\[?n/?a\]?|not|none|unknown|0+|to)$')
-
-def serial(m):
-    if NOT_A_SERIAL.match(m.group(2)):
-        return m.group(0)
-    return m.group(1) + ph('serial', m.group(2), lambda n: 'SERIAL-%d' % n)
-
-RULES = [
-    # UUIDs (GPU/MIG UUIDs, Weka cluster GUID, filesystem UUIDs on the kernel command line)
-    (re.compile(r'(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])'),
-     lambda m: ph('uuid', m.group(0), lambda n: '00000000-0000-0000-0000-%012d' % n)),
-    # 'Serial Number : X', '[SN] Serial number: X' (but not 'N/A')
-    (re.compile(r'(?i)(serial[ _]?(?:number|no)?\s*[:=]\s*)([^\s,;]+)'), serial),
-    # node_guid / sys_image_guid / port_guid values
-    (re.compile(r'(?i)(guid\S*\s*[:=]?\s*)((?:0x)?[0-9a-f]{4}(?::?[0-9a-f]{4}){3})(?![\w:])'),
-     lambda m: m.group(1) + ph('guid', m.group(2), lambda n: 'GUID-%d' % n)),
-    # perftest GIDs (decimal bytes)
-    (re.compile(r'(?i)(GID:\s*)((?:\d{1,3}:){15}\d{1,3})(?![\d:])'), perftest_gid),
-    # MACs, IPoIB hardware addresses, PCIe Device Serial Numbers (xx-xx-..)
-    (re.compile(r'(?i)(?<![\w:-])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?:[:-][0-9a-f]{2})*(?![\w:-])'),
-     lambda m: m.group(0) if len(set(re.sub('[:-]', '', m.group(0).lower()))) == 1   # ff:ff.., 00:00..
-     else ph('mac', m.group(0), lambda n: '02:00:00:00:%02x:%02x' % (n >> 8, n & 255))),
-    # IPv6, including IPv4-mapped '::ffff:192.168.1.5'
-    (re.compile(r'(?i)(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}(?:' + V4 + r'|[0-9a-f]{0,4})(?![\w:])(?!\.\d)'), v6),
-    # IPv4 ranges 'a.b.c.d-e.f.g.h'
-    (re.compile(r'(?<![\w.\-])(' + V4 + r')-(' + V4 + r')(?![\w\-])(?!\.\d)'), v4_range),
-    # IPv4: a trailing '.' (end of sentence) is fine; a '-' either side means a version
-    # string like MLNX_OFED_LINUX-24.10-4.1.4.0
-    (re.compile(r'(?<![\w.\-])' + V4 + r'(?![\w\-])(?!\.\d)'), v4),
-]
-
-word_rules = []
-for kind, fmt, path_only in (('domain', lambda n: 'domain%d.example' % n, False),
-                             ('host', host_fmt, False),
-                             ('user', lambda n: 'user%d' % n, True)):
-    names = words[kind] + (words['self'] if kind == 'host' else [])
-    for w in sorted(set(names), key=len, reverse=True):
-        if path_only:   # usernames only as path components ('will' is also an English word)
-            rx = re.compile(r'(?<=/)' + re.escape(w) + r'(?=/|\s|$|[\'"])', re.M)
-        else:           # as given or lowercase (DNS), not any case: hostname 'h100' mustn't eat 'NVIDIA H100'
-            alts = '|'.join(re.escape(x) for x in sorted({w, w.lower()}))
-            rx = re.compile(r'(?<![A-Za-z0-9])(?:' + alts + r')(?![A-Za-z0-9])')
-        word_rules.append((rx, (lambda k, o, f: lambda m: ph(k, o, f))(kind, w, fmt)))
-
-def redact(text):
-    for rx, fn in word_rules + RULES:
-        text = rx.sub(fn, text)
-    return text.replace(P0, '').replace(P1, '')
-
-rbase = redact(base)
-dst = os.path.join(dstparent, rbase)
-skip = {'.created-dirs', 'cufile_tool.py', 'redact.py', 'redaction-map.txt', 'redact-errors.log'}
-for root, dirs, files in os.walk(src):
-    rel = os.path.relpath(root, src)
-    os.makedirs(os.path.join(dst, rel), exist_ok=True)
-    for f in files:
-        if rel == '.' and f in skip:
-            continue
-        data = open(os.path.join(root, f), 'rb').read()
-        out = redact(data.decode('utf-8', 'surrogateescape')).encode('utf-8', 'surrogateescape')
-        open(os.path.join(dst, rel, redact(f)), 'wb').write(out)
-
-with open(mapfile, 'w') as fh:
-    fh.write('# gdcheck redaction map: placeholder -> original. Keep this file; do not share it.\n')
-    for kind, d in maps.items():
-        for orig, new in d.items():
-            fh.write('%-8s %-40s %s\n' % (kind, new, orig))
-print(rbase)
-PYEOF
 
 # ================================================================ checks ===
 
@@ -1023,8 +739,7 @@ check_gds() {
         fail "cufile.json not found at $CUFILE_JSON" "Installed by libcufile; set CUFILE_ENV_PATH_JSON if it lives elsewhere"
     else
         local cfg
-        cfg=$(python3 "$CUFILE_PY" show "$CUFILE_JSON" 2>&1)
-        if grep -q '^ERROR=' <<<"$cfg" || [[ -z $cfg ]]; then
+        if ! cfg=$(gpy gpudirect.cufile show "$CUFILE_JSON" 2>&1) || grep -q '^ERROR=' <<<"$cfg" || [[ -z $cfg ]]; then
             fail "Cannot parse $CUFILE_JSON: ${cfg#ERROR=}"
         else
             pass "cufile.json parsed: $CUFILE_JSON"
@@ -1243,7 +958,7 @@ check_gds_functional() {
     if [[ $HAVE_GPU -eq 0 ]]; then skip "No GPU"; return; fi
     if [[ -z $GDSIO ]]; then skip "gdsio not available"; return; fi
     if [[ ${#TESTDIRS[@]} -eq 0 ]]; then skip "No writable WekaFS directory"; return; fi
-    if [[ ! -r $CUFILE_JSON ]] || ! python3 "$CUFILE_PY" strict "$CUFILE_JSON" "$LOGDIR/cufile-strict.json" "$LOGDIR" >/dev/null 2>&1; then
+    if [[ ! -r $CUFILE_JSON ]] || ! gpy gpudirect.cufile strict "$CUFILE_JSON" "$LOGDIR/cufile-strict.json" "$LOGDIR" >/dev/null 2>&1; then
         skip "Could not build a strict cufile.json from $CUFILE_JSON"
         return
     fi
@@ -1251,8 +966,8 @@ check_gds_functional() {
     info "Using $CUFILE_ENV_PATH_JSON (allow_compat_mode=false, so any fallback to CPU I/O is an error)"
     # A copy with compat mode on, for measuring what applications get if GDS fails here.
     # Its cuFile log goes in a subdirectory: compat-mode messages there are expected.
-    COMPAT_JSON="" COMPAT_ORIG=$(python3 "$CUFILE_PY" show "$CUFILE_JSON" 2>/dev/null | sed -n 's/^allow_compat_mode=//p')
-    if mkdir -p "$LOGDIR/compat-run" && python3 "$CUFILE_PY" compat "$CUFILE_JSON" "$LOGDIR/cufile-compat.json" "$LOGDIR/compat-run" >/dev/null 2>&1; then
+    COMPAT_JSON="" COMPAT_ORIG=$(gpy gpudirect.cufile show "$CUFILE_JSON" 2>/dev/null | sed -n 's/^allow_compat_mode=//p')
+    if mkdir -p "$LOGDIR/compat-run" && gpy gpudirect.cufile compat "$CUFILE_JSON" "$LOGDIR/cufile-compat.json" "$LOGDIR/compat-run" >/dev/null 2>&1; then
         COMPAT_JSON="$LOGDIR/cufile-compat.json"
     fi
 
@@ -1458,79 +1173,6 @@ summary() {
 
 # Extra diagnostics that the checks don't save themselves, so the log bundle has
 # everything needed to diagnose a failure from another machine.
-# Module-file helpers for peermem_build_diag. Compressed modules are decompressed first:
-# kmod may lack zstd/xz support and binutils can't read them at all.
-ko_plain() {
-    local ko=$1 tmp rc=0
-    shift
-    case $ko in
-        *.zst|*.xz|*.gz)
-            tmp=$(mktemp) || return 1
-            case $ko in
-                *.zst) zstd -qdc "$ko" ;;
-                *.xz)  xz -dc "$ko" ;;
-                *.gz)  gzip -dc "$ko" ;;
-            esac >"$tmp" 2>/dev/null && "$@" "$tmp" || rc=1
-            rm -f "$tmp"
-            return $rc ;;
-        *) "$@" "$ko" ;;
-    esac
-}
-# Section "NAME" of ELF file $2: prints "offset size" (decimal), or nothing
-_elf_section() {
-    readelf -SW "$2" 2>/dev/null | awk -v n="$1" '{sub(/^ *\[ *[0-9]+\] */, "")} $1 == n {print $4, $5; exit}' \
-        | { read -r o z && [[ -n $o ]] && echo "$(( 0x$o )) $(( 0x$z ))"; }
-}
-# Symbol versions (CRCs) module file $1 expects, read from its __versions section, as
-# "0x<crc> <symbol>" lines. Handles the classic fixed 64-byte entries (u64 crc, name) and the
-# variable-length ones some kernels use (u32 entry length, u32 crc, name, padded to 4 bytes),
-# which kmod 31 (Ubuntu 24.04) can't read.
-_elf_import_crcs() {
-    local o z
-    read -r o z < <(_elf_section __versions "$1") || return 1
-    [[ -n $z && $z -gt 8 ]] || return 1
-    od -An -v -tu1 -j "$o" -N "$z" "$1" | awk -v size="$z" '
-        { for (i = 1; i <= NF; i++) b[n++] = $i }
-        function le32(p) { return b[p] + 256 * (b[p+1] + 256 * (b[p+2] + 256 * b[p+3])) }
-        function hex(p) { return sprintf("0x%02x%02x%02x%02x", b[p+3], b[p+2], b[p+1], b[p]) }
-        END {
-            classic = (size % 64 == 0 && b[4] + b[5] + b[6] + b[7] == 0)
-            p = 0
-            while (p + 8 < size) {
-                if (classic) { c = hex(p); step = 64 }
-                else { step = le32(p); c = hex(p + 4); if (step < 12 || step % 4 || p + step > size) exit 1 }
-                name = ""
-                for (q = p + 8; q < p + step && q < size && b[q] != 0; q++) name = name sprintf("%c", b[q])
-                print c, name
-                p += step
-            }
-        }'
-}
-# CRC module file $2 exports for symbol $1, as 0x%08x. Via the __crc_<sym> symbol (into __kcrctab*,
-# or absolute before kernel 5.19); else via the export table: __kcrctab* is parallel to __ksymtab*,
-# and __ksymtab*'s relocations name the exported (global) symbol of each entry.
-_elf_export_crc() {
-    local sym=$1 f=$2 val ndx off sec roff ko kz sz esz
-    read -r val ndx < <(readelf -sW "$f" | awk -v s="__crc_$sym" '$8 == s {print $2, $7; exit}')
-    if [[ -n ${val:-} && -n ${ndx:-} ]]; then
-        if [[ $ndx == ABS ]]; then printf '0x%08x\n' $(( 0x$val & 0xffffffff )); return 0; fi
-        off=$(readelf -SW "$f" | awk -v n="$ndx" '{sub(/^ *\[ */, ""); sub(/\]/, "")} $1 == n {print $5; exit}')
-        [[ -n $off ]] || return 1
-        printf '0x%s\n' "$(od -An -tx4 -j $(( 0x$off + 0x$val )) -N4 "$f" | tr -d ' \n')"
-        return 0
-    fi
-    read -r sec roff < <(readelf -rW "$f" 2>/dev/null | awk -v s="$sym" '
-        /^Relocation section/ { sec = $3; gsub(/\047/, "", sec) }
-        sec ~ /^\.rela__ksymtab(_gpl)?$/ && $5 == s && $6 == "+" && $7 == "0" { print sec, $1; exit }')
-    [[ -n ${sec:-} ]] || return 1
-    sec=${sec#.rela}
-    read -r _ sz < <(_elf_section "$sec" "$f")
-    read -r ko kz < <(_elf_section "${sec/ksymtab/kcrctab}" "$f")
-    [[ -n ${sz:-} && -n ${kz:-} && $kz -gt 0 ]] || return 1
-    esz=$(( sz / (kz / 4) ))
-    [[ $esz -gt 0 && $(( 0x$roff % esz )) -eq 0 ]] || return 1
-    printf '0x%s\n' "$(od -An -tx4 -j $(( ko + 0x$roff / esz * 4 )) -N4 "$f" | tr -d ' \n')"
-}
 # Why nvidia_peermem won't load after a rebuild: which module file modprobe picks, the
 # ib_register_peer_memory_client version each copy expects, what ib_core exports (on disk and
 # loaded), and the OFED Module.symvers / packages / DKMS build log the NVIDIA build used
@@ -1541,11 +1183,11 @@ peermem_build_diag() {
     echo "== every nvidia-peermem module for $k (mtime, ${sym} version it expects):"
     while IFS= read -r f; do
         printf '%s  %s  expects %s\n' "$(stat -c %y "$f" | cut -d. -f1)" "$f" \
-            "$( { ko_plain "$f" _elf_import_crcs 2>/dev/null || modprobe --dump-modversions "$f" 2>/dev/null; } | awk -v s="$sym" '$2 == s {print $1; f=1} END {if (!f) print "(none: built without OFED)"}')"
+            "$( { gpy gpudirect.kmod imports "$f" 2>/dev/null || modprobe --dump-modversions "$f" 2>/dev/null; } | awk -v s="$sym" '$2 == s {print $1; f=1} END {if (!f) print "(none: built without OFED)"}')"
     done < <(find /lib/modules/"$k" -name 'nvidia-peermem.ko*' 2>/dev/null)
     ibc=$(modinfo -F filename ib_core 2>/dev/null)
     echo "== ib_core on disk: $ibc"
-    echo "   exports $sym version: $(ko_plain "$ibc" _elf_export_crc "$sym" 2>/dev/null || echo "(not found, or unreadable: zstd/xz installed? $(command -v zstd xz | paste -sd' '))")"
+    echo "   exports $sym version: $(gpy gpudirect.kmod export-crc "$ibc" "$sym" 2>/dev/null || echo "(not found, or unreadable: zstd installed? $(command -v zstd || echo no))")"
     echo "   srcversion on disk: $(modinfo -F srcversion ib_core 2>/dev/null)  loaded: $(cat /sys/module/ib_core/srcversion 2>/dev/null || echo '(not loaded)')"
     echo "   (if these differ, the loaded ib_core is an older copy, e.g. from the initramfs: update-initramfs -u and reboot)"
     echo "== other ib_core modules for $k:"
@@ -1635,10 +1277,10 @@ make_bundle() {
         for u in "${users[@]}"; do
             [[ -n $u && $u != root ]] && args+=("user=$u")
         done
-        # Never fall back to an unredacted bundle: no redaction, no bundle. -I so Python
-        # doesn't import modules from the log dir, which may be writable by others.
+        # Never fall back to an unredacted bundle: no redaction, no bundle. (gpy runs Python
+        # isolated, so it doesn't import modules from the log dir, which may be writable by others.)
         # The redactor prints the (redacted) directory name it wrote under $STAGE.
-        if ! base=$(python3 -I "$REDACT_PY" "$LOGDIR" "$STAGE" "$LOGDIR/redaction-map.txt" "$base" "${args[@]}" \
+        if ! base=$(gpy gpudirect.redact "$LOGDIR" "$STAGE" "$LOGDIR/redaction-map.txt" "$base" "${args[@]}" \
                     2>"$LOGDIR/redact-errors.log") || [[ -z $base || ! -d $STAGE/$base ]]; then
             rm -rf "$STAGE"; STAGE=""
             bundle_error "redaction failed (see $LOGDIR/redact-errors.log)" \
@@ -1676,6 +1318,54 @@ bundle_error() { # bundle_error WHY [HINT]
     [[ -n ${2:-} ]] && printf '      -> %s\n' "$2" >&2
     return 0
 }
+
+# Everything above only defines functions and defaults; everything below runs. Sourcing the script
+# (as tests/ does) stops here.
+[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0
+
+# ================================================================== setup ===
+# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
+need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -m|--weka-mount) need_arg "$@"; WEKA_MOUNT=$2; shift 2 ;;
+        -g|--gpu)        need_arg "$@"; GPU_ID=$2; shift 2 ;;
+        -d|--rdma-dev)   need_arg "$@"; RDMA_DEV=$2; shift 2 ;;
+        --only)
+            need_arg "$@"
+            case $2 in
+                gdr) RUN_GDS=0 ;;
+                gds) RUN_GDR=0 ;;
+                *) echo "--only takes gdr or gds" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
+        --no-func)       RUN_FUNC=0; shift ;;
+        --size)          need_arg "$@"; GDSIO_SIZE=$2; shift 2 ;;
+        --io-size)       need_arg "$@"; GDSIO_IO=$2; shift 2 ;;
+        --threads)       need_arg "$@"; GDSIO_THREADS=$2; shift 2 ;;
+        --nccl-tests)    need_arg "$@"; NCCL_TESTS=$2; shift 2 ;;
+        --logdir)        need_arg "$@"; LOGDIR=$2; shift 2 ;;
+        --keep)          KEEP=1; shift ;;
+        --no-redact)     REDACT=0; shift ;;
+        --ascii)         ASCII=1; shift ;;
+        -v|--verbose)    VERBOSE=1; shift ;;
+        -h|--help)       usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+gpy_check
+
+setup_output
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+[[ -z $LOGDIR ]] && LOGDIR="./gdcheck-$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$LOGDIR" || { echo "Cannot create log dir $LOGDIR" >&2; exit 2; }
+LOGDIR=$(cd "$LOGDIR" && pwd)
+: >"$LOGDIR/.created-dirs"   # this run's test dirs only: never delete dirs kept by an earlier run
+REPORT="$LOGDIR/gdcheck-report.txt"
+
 
 # =================================================================== main ===
 printf '%sgdcheck - GPUDirect RDMA / Storage readiness%s  (%s)\n' "$C_B" "$C_0" "$(date -Is)"
