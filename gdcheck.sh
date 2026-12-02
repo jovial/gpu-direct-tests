@@ -1476,7 +1476,7 @@ peermem_build_diag() {
     echo "== other ib_core modules for $k:"
     find /lib/modules/"$k" -name 'ib_core.ko*' 2>/dev/null
     echo "== initramfs RDMA modules:"
-    lsinitramfs /boot/initrd.img-"$k" 2>/dev/null | grep -E '/(ib_core|mlx5_core|mlx_compat)\.ko' || echo "(none, or lsinitramfs unavailable)"
+    timeout 60 lsinitramfs /boot/initrd.img-"$k" 2>/dev/null | grep -E '/(ib_core|mlx5_core|mlx_compat)\.ko' || echo "(none, or lsinitramfs unavailable)"
     echo "== OFED Module.symvers ($sym), in the order NVIDIA's build looks:"
     for d in /usr/src/ofa_kernel/"$(uname -m)"/"$k" /usr/src/ofa_kernel/"$k" /usr/src/ofa_kernel/default /var/lib/dkms/mlnx-ofed-kernel; do
         [[ -e $d ]] || { echo "$d: absent"; continue; }
@@ -1487,7 +1487,7 @@ peermem_build_diag() {
     dpkg -l 2>/dev/null | awk '$1 ~ /^.i/ && $2 ~ /^(mlnx-ofed-kernel|doca-ofed|nvidia-dkms|nvidia-kernel|linux-modules-nvidia|nvidia-driver|nvidia-fs|mlnx-nvidia-peermem)/ {print $1, $2, $3}'
     rpm -qa 2>/dev/null | grep -E '^(mlnx-ofed-kernel|kmod-mlnx|nvidia-driver|kmod-nvidia)' || true
     echo "== dkms status:"
-    dkms status 2>&1
+    timeout 60 dkms status 2>&1
     echo "== NVIDIA DKMS build log lines about peermem/OFED:"
     for f in /var/lib/dkms/nvidia/*/build/make.log /var/lib/dkms/nvidia/*/"$k"/*/log/make.log; do
         [[ -r $f ]] || continue

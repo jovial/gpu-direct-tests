@@ -138,6 +138,7 @@ PLATFORM_NOTES=()
 die()  { echo "${R}✘ $*${N}" >&2; exit 1; }
 WARNINGS=()
 NEED_REBOOT=0
+DKMS_REBUILT_NOW=0 PEERMEM_TRIAL_OK=0
 REBOOT_WHY=""     # found while planning: a reboot is needed even if nothing is installed
 
 apt_install() { apt-get install -y --no-install-recommends "$@"; }
@@ -251,7 +252,9 @@ ofed_diagnose() {
         initrd=/boot/initrd.img-$KVER
         [[ -r $initrd ]] && command -v lsinitramfs >/dev/null 2>&1 \
             && ird=$(lsinitramfs "$initrd" 2>/dev/null | grep -E '/ib_core\.ko' | head -1 || true)
-        if [[ -n $ird ]]; then
+        # An initramfs built before the installed ib_core can't hold it (an inbox or older OFED
+        # copy); a newer one (OFED's postinst regenerated it) only needs the reboot
+        if [[ -n $ird && -n $f && $initrd -ot $f ]]; then
             OFED_DIAG=initramfs
             OFED_DIAG_MSG="The loaded ib_core is $which (srcversion $loaded; installed $f has $on), and the initramfs has its own copy ($ird), which loads first at boot. Fix: update-initramfs -u -k $KVER, then reboot"
         else
@@ -325,6 +328,7 @@ peermem_loads() {
     [[ $EUID -eq 0 ]] || return 2
     mark=$(kmsg_mark)
     if out=$(modprobe nvidia_peermem 2>&1); then
+        PEERMEM_TRIAL_OK=1
         # rmmod, not modprobe -r: that could unload nvidia too
         [[ $DRY_RUN -eq 1 ]] && { rmmod nvidia_peermem 2>/dev/null || true; }
         return 0
@@ -337,13 +341,26 @@ peermem_loads() {
 
 # Whether a DKMS rebuild of the driver should fix nvidia_peermem not loading. Tries loading it
 # first (the kernel's verdict beats any static check), then peermem_stale. Sets PEERMEM_STALE_WHY.
-# True (and warns) if the nvidia_peermem that fails is the very build this script's last DKMS
-# rebuild for $KVER produced: another rebuild would do the same
-peermem_rebuilt_already() {
-    local pk f=$STATE_DIR/peermem-built-$KVER
-    [[ $FORCE_DKMS -eq 0 && -r $f ]] || return 1
+# Fingerprint of an nvidia_peermem build and what it was built against: the module, the OFED
+# ib_core and the OFED Module.symvers NVIDIA's build takes symbols from (first that exists)
+peermem_build_fp() {
+    local pk d sv=""
     pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
-    [[ -n $pk && -r $pk && $(sha256sum "$pk" | cut -c1-64) == "$(cat "$f")" ]] || return 1
+    [[ -n $pk && -r $pk ]] || return 0
+    for d in /usr/src/ofa_kernel/"$(uname -m)"/"$KVER" /usr/src/ofa_kernel/"$KVER" /usr/src/ofa_kernel/default \
+             /var/lib/dkms/mlnx-ofed-kernel; do
+        if [[ -d $d ]]; then sv=$d/Module.symvers; break; fi
+    done
+    { sha256sum "$pk"; sha256sum "$(ib_core_file)"; [[ -r $sv ]] && sha256sum "$sv"; } 2>/dev/null \
+        | cut -c1-64 | paste -sd' ' || true
+}
+# True (and warns) if the nvidia_peermem that fails is the very build this script's last DKMS
+# rebuild for $KVER produced, against the same OFED: another rebuild would do the same
+peermem_rebuilt_already() {
+    local f=$STATE_DIR/peermem-built-$KVER fp
+    [[ $FORCE_DKMS -eq 0 && -r $f ]] || return 1
+    fp=$(peermem_build_fp)
+    [[ -n $fp && $fp == "$(cat "$f")" ]] || return 1
     warn "nvidia_peermem $PEERMEM_STALE_WHY, although this script already rebuilt the NVIDIA DKMS modules for $KVER, so another rebuild won't help.${PEERMEM_SYMVERS_DETAIL:+ $PEERMEM_SYMVERS_DETAIL.} Check that the loaded ib_core is the installed OFED one (reboot after OFED installs/updates) and that /usr/src/ofa_kernel is from the installed OFED (reinstall mlnx-ofed-kernel-dkms). gdcheck's bundle has the details in diag/peermem-build.log. (--rebuild-dkms forces a rebuild anyway)"
     return 0
 }
@@ -358,7 +375,7 @@ peermem_needs_rebuild() {
     # A rebuild only replaces the DKMS copy (updates/dkms): is that the one modprobe loads?
     ko=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
     dk=$(find "/lib/modules/$KVER/updates/dkms" -name 'nvidia-peermem.ko*' 2>/dev/null | head -1 || true)
-    if [[ -n $dk && -n $ko && $ko != "$dk" ]]; then
+    if [[ -n $dk && -n $ko && $ko != /lib/modules/"$KVER"/updates/dkms/* ]]; then
         warn "modprobe loads nvidia_peermem from $ko, not the DKMS-built $dk, so rebuilding won't change what loads. Remove the package that owns it (dpkg -S $ko), then depmod -a $KVER"
         return 1
     fi
@@ -1169,7 +1186,7 @@ if [[ ${#PLAN_DESC[@]} -eq 0 ]]; then
     echo
     if [[ -n $REBOOT_WHY ]]; then
         echo "${Y}Nothing to install, but reboot: $REBOOT_WHY (see the notes above).${N} Then re-run this script."
-    elif [[ $OFED_PRESENT -eq 1 && -n ${DRV_VER:-} && ! -d /sys/module/nvidia_peermem ]]; then
+    elif [[ $OFED_PRESENT -eq 1 && -n ${DRV_VER:-} && ! -d /sys/module/nvidia_peermem && $PEERMEM_TRIAL_OK -eq 0 ]]; then
         echo "${Y}Nothing this script can change, but nvidia_peermem doesn't load: see the notes above.${N}"
     else
         echo "${G}Nothing to do: all dependencies are in place.${N}"
@@ -1349,21 +1366,29 @@ EOF
 }
 
 do_dkms_rebuild() {
-    local mod mv n=0
+    local mod mv n=0 built=0
     for mod in nvidia nvidia-fs; do
         while read -r mv; do
             [[ -z $mv ]] && continue
             info "dkms install --force $mod/$mv -k $KVER"
-            dkms install --force "$mod/$mv" -k "$KVER" || warn "DKMS rebuild of $mod/$mv failed"
+            if dkms install --force "$mod/$mv" -k "$KVER"; then
+                [[ $mod == nvidia ]] && built=1
+            else
+                warn "DKMS rebuild of $mod/$mv failed"
+            fi
             n=$((n + 1))
         done < <(dkms status "$mod" 2>/dev/null | sed -nE "s|^$mod/([^,:]+)[,:].*|\1|p" | sort -u)
     done
     [[ $n -gt 0 ]] && record "DKMS_REBUILT $KVER"
     # Which nvidia-peermem build this produced, so a later run can tell that this exact build
     # still fails to load (another rebuild won't help) from a new one (driver upgraded since)
-    local pk
-    pk=$(modinfo -k "$KVER" -F filename nvidia_peermem 2>/dev/null | head -1 || true)
-    [[ -n $pk && -r $pk ]] && sha256sum "$pk" | cut -c1-64 >"$STATE_DIR/peermem-built-$KVER" 2>/dev/null || true
+    # (only if the nvidia build succeeded: otherwise the module on disk is the old one)
+    if [[ $built -eq 1 ]]; then
+        mkdir -p "$STATE_DIR"; peermem_build_fp >"$STATE_DIR/peermem-built-$KVER" 2>/dev/null || true
+    else
+        rm -f "$STATE_DIR/peermem-built-$KVER"
+    fi
+    DKMS_REBUILT_NOW=$built
     [[ $n -gt 0 ]] || warn "No nvidia / nvidia-fs DKMS modules found to rebuild (dkms status): if the driver isn't DKMS-built, reinstall it after OFED"
     NEED_REBOOT=1
 }
@@ -1477,7 +1502,11 @@ for m in nvidia "${MODS[@]}"; do
             # since boot. A reboot (or initramfs update) fixes that, not a rebuild.
             warn "nvidia_peermem did not load ($msg): $OFED_DIAG_MSG"
         elif [[ $m == nvidia_peermem ]] && peermem_stale; then
-            warn "nvidia_peermem did not load ($msg): it $PEERMEM_STALE_WHY. Re-run with --rebuild-dkms"
+            if [[ $DKMS_REBUILT_NOW -eq 1 ]]; then
+                warn "nvidia_peermem did not load ($msg) even after rebuilding it just now: it $PEERMEM_STALE_WHY. So the NVIDIA build isn't taking OFED's symbols from where expected, and another rebuild won't help. Run gdcheck.sh and look at diag/peermem-build.log in its bundle (Module.symvers candidates and the DKMS build log)"
+            else
+                warn "nvidia_peermem did not load ($msg): it $PEERMEM_STALE_WHY. Re-run with --rebuild-dkms"
+            fi
         elif [[ $m == nvidia_peermem && $PEERMEM_SYMVERS_BAD -eq 1 ]]; then
             # A DKMS rebuild doesn't need a reboot for nvidia_peermem (the loaded nvidia module is the
             # same version), so failing like this means the build used the wrong OFED symbols.
