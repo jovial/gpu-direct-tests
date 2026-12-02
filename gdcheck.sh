@@ -17,6 +17,7 @@ export LC_ALL=C
 export CUDA_DEVICE_ORDER=PCI_BUS_ID   # CUDA device N = nvidia-smi GPU N (perftest, gdsio, NCCL)
 
 PROG=${0##*/}
+GDCHECK_ARGS="$*"
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
 # ---------------------------------------------------------------- options ---
@@ -118,6 +119,8 @@ record() {
     esac
     printf '  %s %s\n' "$sym" "$msg"
     [[ -n $hint ]] && printf '      %s-> %s%s\n' "$C_D" "$hint" "$C_0"
+    report "  [$st] $msg"
+    [[ -n $hint ]] && report "      -> $hint"
     RESULTS+=("$st|$SECTION|$msg|$hint")
 }
 pass()   { record PASS "$@"; }
@@ -125,9 +128,11 @@ fail()   { record FAIL "$@"; }
 warn()   { record WARN "$@"; }
 skip()   { record SKIP "$@"; }
 info()   { record INFO "$@"; }
-detail() { printf '      %s%s%s\n' "$C_D" "$*" "$C_0"; }
+detail() { printf '      %s%s%s\n' "$C_D" "$*" "$C_0"; report "      $*"; }
 vdetail() { [[ $VERBOSE -eq 1 ]] && detail "$@"; return 0; }
-section() { SECTION=$1; printf '\n%s== %s ==%s\n' "$C_B" "$1" "$C_0"; }
+section() { SECTION=$1; printf '\n%s== %s ==%s\n' "$C_B" "$1" "$C_0"; report "" "== $1 =="; }
+# Plain-text copy of everything printed, kept in the log bundle
+report() { [[ -n ${REPORT:-} ]] && printf '%s\n' "$@" >>"$REPORT"; return 0; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -190,6 +195,7 @@ trap 'exit 130' INT TERM
 mkdir -p "$LOGDIR" || { echo "Cannot create log dir $LOGDIR" >&2; exit 2; }
 LOGDIR=$(cd "$LOGDIR" && pwd)
 : >"$LOGDIR/.created-dirs"   # this run's test dirs only: never delete dirs kept by an earlier run
+REPORT="$LOGDIR/gdcheck-report.txt"
 
 # Helper for cufile.json: it allows // comments, so strip them before parsing.
 CUFILE_PY="$LOGDIR/cufile_tool.py"
@@ -942,9 +948,11 @@ check_gds_functional() {
         gds_functional_one "$dir" "$sfx" || ok=0
     done
 
-    if grep -qiE 'compat' "$LOGDIR"/cufile*.log 2>/dev/null; then
-        warn "cufile log mentions compat mode" "$(grep -hiE 'compat' "$LOGDIR"/cufile*.log | head -1 | cut -c1-160)"
-    fi
+    # Ignore the properties dump (e.g. 'properties.use_compat_mode : false'), which is
+    # always logged; only lines about I/O actually falling back to compat mode count.
+    local compat
+    compat=$(grep -hiE 'compat' "$LOGDIR"/cufile*.log 2>/dev/null | grep -viE 'properties\.|_compat_mode *:' | head -1 | cut -c1-160)
+    [[ -n $compat ]] && warn "cufile log mentions compat mode" "$compat"
     [[ $ok -eq 1 ]] && GDS_FUNC=PASS || GDS_FUNC=FAIL
     unset CUFILE_ENV_PATH_JSON
 }
@@ -1049,6 +1057,53 @@ summary() {
     echo "  Logs: $LOGDIR"
 }
 
+# Extra diagnostics that the checks don't save themselves, so the log bundle has
+# everything needed to diagnose a failure from another machine.
+collect_diag() {
+    local d=diag m
+    mkdir -p "$LOGDIR/$d"
+    {
+        echo "date: $(date -Is)"; echo "args: $GDCHECK_ARGS"
+        uname -a; cat /etc/os-release 2>/dev/null; echo; echo "cmdline: $(cat /proc/cmdline)"
+        echo "virt: $(systemd-detect-virt 2>/dev/null)"
+    } >"$LOGDIR/$d/system.log" 2>&1
+    run $d/dmesg 30 dmesg -T
+    run $d/lsmod 30 lsmod
+    for m in nvidia nvidia_peermem nvidia_fs ib_core mlx5_core; do
+        run $d/modinfo-$m 30 modinfo $m
+    done
+    run $d/nvidia-smi-q 60 nvidia-smi -q
+    run $d/nvidia-smi-topo 60 nvidia-smi topo -m
+    run $d/lspci-tree 30 lspci -tvnn
+    run $d/lspci-vvv 60 lspci -vvvnn
+    run $d/ibv_devinfo 30 ibv_devinfo -v
+    have ofed_info && run $d/ofed_info 30 ofed_info -s
+    run $d/ip-addr 30 ip -br addr
+    run $d/limits 30 bash -c 'ulimit -a'
+    [[ -f $CUFILE_JSON ]] && cp "$CUFILE_JSON" "$LOGDIR/$d/" 2>/dev/null
+    ls /etc/modules-load.d/ /etc/modprobe.d/ >"$LOGDIR/$d/modprobe-dirs.log" 2>&1
+    if have weka; then
+        run $d/weka-status 60 weka status
+        run $d/weka-local-status 60 weka local status
+        run $d/weka-local-ps 60 weka local ps
+    fi
+    if [[ -r /proc/driver/nvidia-fs/stats ]]; then
+        cp /proc/driver/nvidia-fs/stats "$LOGDIR/$d/nvidia-fs-stats.log" 2>/dev/null
+    fi
+    return 0
+}
+
+# Tar up the log directory (next to it) so it's one file to copy off the node.
+make_bundle() {
+    local parent base
+    parent=$(dirname "$LOGDIR") base=$(basename "$LOGDIR")
+    if tar czf "$LOGDIR.tgz" -C "$parent" --exclude="$base/.created-dirs" --exclude="$base/cufile_tool.py" "$base" 2>/dev/null; then
+        printf '  %sTo get help, send this file: %s%s\n' "$C_B" "$LOGDIR.tgz" "$C_0"
+    else
+        echo "  Couldn't create $LOGDIR.tgz; send the $LOGDIR directory instead"
+    fi
+}
+
 # =================================================================== main ===
 printf '%sgdcheck - GPUDirect RDMA / Storage readiness%s  (%s)\n' "$C_B" "$C_0" "$(date -Is)"
 check_platform
@@ -1061,7 +1116,12 @@ if [[ $RUN_GDS -eq 1 ]]; then
     check_weka
     check_gds_functional
 fi
-summary
+collect_diag
+# The summary is plain printf output, so copy it (minus colours) into the report too
+SUMMARY_OUT=$(REPORT="" summary)   # REPORT="": the lines are added below, once
+printf '%s\n' "$SUMMARY_OUT"
+printf '%s\n' "$SUMMARY_OUT" | sed 's/\x1b\[[0-9;]*m//g' >>"$REPORT"
+make_bundle
 
 [[ $N_FAIL -gt 0 ]] && exit 1
 exit 0

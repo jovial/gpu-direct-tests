@@ -41,6 +41,11 @@ Between two VMs: `tools/gdr-vm-test.sh --peer <other-vm>` (see [docs/vm-gdr.md](
 
 Each node has its own `cufile.json` and PCIe topology, so run the checker on every node.
 
+Every run writes `gdcheck-<host>-<time>/` (command logs, a plain-text `gdcheck-report.txt`, and
+`diag/` with dmesg, `nvidia-smi -q`, lspci, modinfo, `ibv_devinfo`, `cufile.json` and weka status)
+and packs it into `gdcheck-<host>-<time>.tgz`. That one file is all that's needed to diagnose a
+failure from elsewhere.
+
 Options: `--only gdr|gds`, `--gpu N`, `--rdma-dev mlx5_X`, `--no-func` (config checks only),
 `--size/--io-size/--threads` (gdsio), `--nccl-tests DIR`, `--ascii`, `-v`. See `--help`.
 
