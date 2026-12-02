@@ -7,7 +7,8 @@
 #   * GPUDirect RDMA      (GPU memory <-> RDMA NIC, no host bounce)
 #   * GPUDirect Storage   (GPU memory <-> WekaFS via cuFile, no host bounce)
 #
-# Exit status: 0 = no failures, 1 = at least one FAIL, 2 = usage error.
+# Exit status: 0 = no failures, 1 = at least one FAIL, 2 = usage error,
+#              3 = the support bundle (.tgz) couldn't be made (e.g. redaction failed).
 # Run as root for full coverage (ACS / lspci capabilities, nvidia-fs stats).
 #
 # Single self-contained file so it can be scp'd to any node.
@@ -1232,7 +1233,7 @@ collect_diag() {
 make_bundle() {
     local parent base host stage tgz u args=()
     parent=$(dirname "$LOGDIR") base=$(basename "$LOGDIR")
-    stage=$(mktemp -d) || { echo "  Couldn't create a temporary directory for the bundle"; return; }
+    stage=$(mktemp -d) || { bundle_error "couldn't create a temporary directory"; return 1; }
     if [[ $REDACT -eq 1 ]]; then
         host=$(hostname -s)
         base=${base//$host/host1}   # same placeholder the redactor gives the first host
@@ -1244,15 +1245,20 @@ make_bundle() {
         for u in "${TESTDIRS[@]}"; do   # owner of the directory the GDS test ran in
             args+=("user=$(stat -c %U "$(dirname "$u")" 2>/dev/null)")
         done
+        # Never fall back to an unredacted bundle: no redaction, no bundle.
         if ! python3 "$REDACT_PY" "$LOGDIR" "$stage/$base" "$LOGDIR/redaction-map.txt" "${args[@]}" 2>"$LOGDIR/redact-errors.log"; then
-            echo "  Couldn't redact the logs (see $LOGDIR/redact-errors.log), so no bundle was made;"
-            echo "  re-run with --no-redact, or send the $LOGDIR directory after checking it"
             rm -rf "$stage"
-            return
+            bundle_error "redaction failed (see $LOGDIR/redact-errors.log)" \
+                "Fix that, or re-run with --no-redact to bundle the logs unredacted"
+            return 1
         fi
     else
-        cp -a "$LOGDIR" "$stage/$base" &&
-            rm -f "$stage/$base"/{.created-dirs,cufile_tool.py,redact.py,redaction-map.txt,redact-errors.log}
+        if ! cp -a "$LOGDIR" "$stage/$base"; then
+            rm -rf "$stage"
+            bundle_error "couldn't copy $LOGDIR"
+            return 1
+        fi
+        rm -f "$stage/$base"/{.created-dirs,cufile_tool.py,redact.py,redaction-map.txt,redact-errors.log}
     fi
     tgz="$parent/$base.tgz"
     if tar czf "$tgz" -C "$stage" "$base" 2>/dev/null; then
@@ -1264,9 +1270,18 @@ make_bundle() {
             echo "  (NOT redacted: it contains hostnames, IPs, hardware serials/GUIDs and paths; no passwords or keys)"
         fi
     else
-        echo "  Couldn't create $tgz; send the $LOGDIR directory instead"
+        rm -f "$tgz"
+        rm -rf "$stage"
+        bundle_error "tar couldn't write $tgz"
+        return 1
     fi
     rm -rf "$stage"
+}
+
+bundle_error() { # bundle_error WHY [HINT]
+    printf '  %s%s No support bundle made: %s%s\n' "$C_R" "$S_FAIL" "$1" "$C_0" >&2
+    [[ -n ${2:-} ]] && printf '      -> %s\n' "$2" >&2
+    return 0
 }
 
 # =================================================================== main ===
@@ -1286,7 +1301,7 @@ collect_diag
 SUMMARY_OUT=$(REPORT="" summary)   # REPORT="": the lines are added below, once
 printf '%s\n' "$SUMMARY_OUT"
 printf '%s\n' "$SUMMARY_OUT" | sed 's/\x1b\[[0-9;]*m//g' >>"$REPORT"
-make_bundle
+make_bundle || exit 3
 
 [[ $N_FAIL -gt 0 ]] && exit 1
 exit 0

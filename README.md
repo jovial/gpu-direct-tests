@@ -48,7 +48,8 @@ elsewhere. The copy is redacted by default: hostnames, usernames in paths, IPs (
 `10.99.<subnet>.<host>`, so /24 subnets stay grouped), MACs/GUIDs, serials and UUIDs become
 placeholders, and the tarball is named `gdcheck-host1-<time>.tgz`. The log directory keeps the
 real values, and its `redaction-map.txt` maps placeholders back (it is never bundled).
-`--no-redact` bundles the logs as they are.
+`--no-redact` bundles the logs as they are. If redaction fails (or python3 is missing) gdcheck
+never falls back to an unredacted bundle: it makes none and exits with status 3.
 
 Options: `--only gdr|gds`, `--gpu N`, `--rdma-dev mlx5_X`, `--no-func` (config checks only),
 `--size/--io-size/--threads` (gdsio), `--nccl-tests DIR`, `--ascii`, `-v`. See `--help`.
