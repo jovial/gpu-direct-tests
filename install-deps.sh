@@ -361,7 +361,7 @@ peermem_rebuilt_already() {
     [[ $FORCE_DKMS -eq 0 && -r $f ]] || return 1
     fp=$(peermem_build_fp)
     [[ -n $fp && $fp == "$(cat "$f")" ]] || return 1
-    warn "nvidia_peermem $PEERMEM_STALE_WHY, although this script already rebuilt the NVIDIA DKMS modules for $KVER, so another rebuild won't help.${PEERMEM_SYMVERS_DETAIL:+ $PEERMEM_SYMVERS_DETAIL.} Check that the loaded ib_core is the installed OFED one (reboot after OFED installs/updates) and that /usr/src/ofa_kernel is from the installed OFED (reinstall mlnx-ofed-kernel-dkms). gdcheck's bundle has the details in diag/peermem-build.log. (--rebuild-dkms forces a rebuild anyway)"
+    warn "nvidia_peermem $PEERMEM_STALE_WHY, although this script already rebuilt the NVIDIA DKMS modules for $KVER, so another rebuild won't help.${PEERMEM_SYMVERS_DETAIL:+ $PEERMEM_SYMVERS_DETAIL.} Check that the loaded ib_core is the installed OFED one (reboot after OFED installs/updates) and that /usr/src/ofa_kernel is from the installed OFED (reinstall mlnx-ofed-kernel-dkms). tools/peermem-check.sh shows which copy is wrong (--fix repairs a stale Module.symvers). (--rebuild-dkms forces a rebuild anyway)"
     return 0
 }
 peermem_needs_rebuild() {
@@ -1503,7 +1503,7 @@ for m in nvidia "${MODS[@]}"; do
             warn "nvidia_peermem did not load ($msg): $OFED_DIAG_MSG"
         elif [[ $m == nvidia_peermem ]] && peermem_stale; then
             if [[ $DKMS_REBUILT_NOW -eq 1 ]]; then
-                warn "nvidia_peermem did not load ($msg) even after rebuilding it just now: it $PEERMEM_STALE_WHY. So the NVIDIA build isn't taking OFED's symbols from where expected, and another rebuild won't help. Run gdcheck.sh and look at diag/peermem-build.log in its bundle (Module.symvers candidates and the DKMS build log)"
+                warn "nvidia_peermem did not load ($msg) even after rebuilding it just now: it $PEERMEM_STALE_WHY. So the NVIDIA build isn't taking OFED's symbols from where expected, and another rebuild won't help. Run tools/peermem-check.sh to see which Module.symvers it used and fix it"
             else
                 warn "nvidia_peermem did not load ($msg): it $PEERMEM_STALE_WHY. Re-run with --rebuild-dkms"
             fi

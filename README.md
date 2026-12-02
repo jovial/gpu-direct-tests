@@ -10,6 +10,7 @@ actually work on a GPU node, with a tick or cross per check.
 | [`tools/gdr-vm-test.sh`](tools/gdr-vm-test.sh) | GPUDirect RDMA between two **VMs** (or nodes) over ssh: preflight on both, byte-checked RDMA WRITE/READ between GPU/host memory, perftest bandwidth, dmesg, verdict |
 | [`tools/gdr-verify.c`](tools/gdr-verify.c) | Small verbs + CUDA program used by the VM test: moves patterns between GPU/host buffers on two nodes and checks every word |
 | [`tools/gdr-perftest-2node.sh`](tools/gdr-perftest-2node.sh) | GPU↔GPU RDMA bandwidth between two nodes vs a host-memory baseline |
+| [`tools/peermem-check.sh`](tools/peermem-check.sh) | Why `nvidia_peermem` won't load: compares the symbol version it expects with what the installed OFED `ib_core` exports, the OFED `Module.symvers` NVIDIA's build uses, and the `ib_core` in the initramfs. Says whether a DKMS rebuild will help; `--fix` repairs a stale `Module.symvers` and rebuilds |
 | [`tools/gds-bench.sh`](tools/gds-bench.sh) | gdsio sweep on Weka: GDS vs CPU bounce buffer, CSV output |
 | [`tools/cufile-tool.py`](tools/cufile-tool.py) | Parse `cufile.json` (handles `//` comments) / write a strict copy |
 | [`examples/cufile.json.weka-snippet`](examples/cufile.json.weka-snippet) | cuFile settings needed for Weka |
