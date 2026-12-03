@@ -46,6 +46,32 @@ the module that fails is the one its last rebuild produced.
 I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test files always go in a new
 `gdcheck-<host>-<time>-<pid>` directory, removed afterwards unless `--keep`.
 
+### Single files, without a clone
+
+Each script is also published as one self-contained file (its Python helpers are zipped at the end),
+so you can copy just that file to a node. `latest` follows `master` (rebuilt on every push); for a
+fixed version, use a `v*` release instead
+(`.../releases/download/v0.2.0/gdcheck.sh`):
+
+```bash
+U=https://github.com/jovial/gpu-direct-tests/releases/download/latest
+curl -fLO $U/SHA256SUMS
+curl -fLO $U/install-deps.sh -O $U/gdcheck.sh      # and any of: peermem-check.sh gds-bench.sh
+                                                   # gdr-perftest-2node.sh, gdr-vm-test.sh + gdr-verify.c
+sha256sum -c --ignore-missing SHA256SUMS           # each downloaded file must say OK
+sudo bash install-deps.sh --dry-run
+sudo bash gdcheck.sh
+```
+
+Download, then run: don't pipe them into bash (the scripts read their own file for the helpers,
+and stop if they can't). If `sha256sum -c` fails right after a push to `master`, the release was
+being updated: download again.
+They still need `python3` (3.8 or later). `gdcheck`'s report records which build ran
+(`diag/system.log`). On a node without internet access, download on another machine and `scp` the
+files across.
+
+### With uv
+
 Without a clone, with [uv](https://docs.astral.sh/uv/): `uvx --from git+https://github.com/jovial/gpu-direct-tests gdcheck`
 (also `gpudirect-install-deps`, `peermem-check`, `esxi-gdcheck`, `gdr-vm-test`,
 `gdr-perftest-2node`, `gds-bench`). For root: `sudo "$(command -v uvx)" --from ... gdcheck`.
@@ -54,7 +80,8 @@ The scripts need `python3` (3.8 or later; stock on Ubuntu 24.04) for their helpe
 Between two VMs: `tools/gdr-vm-test.sh --peer <other-vm>` (see [docs/vm-gdr.md](docs/vm-gdr.md)).
 
 VMware ESXi host side: copy `tools/esxi-gdcheck.sh` and `src/gpudirect/redact.py` (its redactor)
-to the same directory on the host and run
+to the same directory on the host (or download both: `curl -fLO $U/esxi-gdcheck.sh -O $U/redact.py`
+with `U` as above, on a machine with internet access) and run
 `sh esxi-gdcheck.sh [--vm NAME]` in the ESXi shell. It reads (never changes) the vGPU Manager,
 graphics mode, PCIe placement, ATS and each GPU VM's vGPU profile and P2P settings, and makes a
 redacted bundle the same way as `gdcheck.sh`. See [docs/blockers.md](docs/blockers.md#nvidia-vgpu).
@@ -191,4 +218,9 @@ Bash scripts do the system work; parsing and decisions are in the Python package
 uv run pytest                                      # Python modules
 tests/bats/run.sh                                  # the bash scripts (bats; fetched if not installed)
 uv run ruff check . && uv run ruff format --check .
+python3 tools/build-dist.py                        # the single-file scripts, into dist/scripts/
 ```
+
+CI ([.github/workflows/dist.yml](.github/workflows/dist.yml)) builds the single files on every push
+to `master` and replaces the assets of the `latest` pre-release; a `v*` tag publishes a fixed
+release. `tests/bats/dist.bats` tests the built files on every push and pull request.

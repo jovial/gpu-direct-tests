@@ -1,0 +1,52 @@
+name: dist
+
+# The single-file scripts (tools/build-dist.py), published as release assets:
+# - every push to master replaces the assets of the "latest" pre-release (a fixed download URL that
+#   follows master)
+# - a v* tag makes a release of its own, which never changes
+# (tests.yml builds and tests them on every push and pull request, in tests/bats/dist.bats)
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dist-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # (git describe, for the version the scripts report)
+      - run: python3 tools/build-dist.py --out dist/scripts
+      - run: DIST=$PWD/dist/scripts tests/bats/run.sh dist.bats # (the very files published)
+
+      - name: Publish to the "latest" pre-release
+        if: github.ref == 'refs/heads/master'
+        run: |
+          git tag -f latest
+          git push -f origin latest
+          notes="Single-file scripts built from master at ${GITHUB_SHA::7}. Updated on every push to master; for a fixed version, use a v* release."
+          gh release view latest >/dev/null 2>&1 \
+            || gh release create latest --prerelease --title "latest (master)" --notes "$notes"
+          gh release edit latest --prerelease --notes "$notes"
+          # assets of files no longer built go; SHA256SUMS last, so it's never ahead of the files
+          # for long (each upload --clobber replaces one asset at a time)
+          for a in $(gh release view latest --json assets -q '.assets[].name'); do
+            [[ -e dist/scripts/$a ]] || gh release delete-asset latest "$a" --yes
+          done
+          find dist/scripts -type f ! -name SHA256SUMS -print0 | xargs -0 gh release upload latest --clobber
+          gh release upload latest dist/scripts/SHA256SUMS --clobber
+
+      - name: Publish a versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create "$GITHUB_REF_NAME" dist/scripts/* --title "$GITHUB_REF_NAME" --generate-notes

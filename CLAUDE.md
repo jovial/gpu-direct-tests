@@ -64,6 +64,12 @@ Read `KEY=value` output with `gpy_kv PREFIX KEY... <<<"$out"`, naming the keys t
 `while IFS='=' read` loops. For lines that must be handled in order (peermem-check's `BAD=`/`SAY=`
 verdict lines), loop over the output and `case` on the key.
 
+Single-file builds: `tools/build-dist.py` replaces the `GPUDIRECT_SRC=` line with
+`zip:<the script itself>` and appends the package, zipped, after a `__GPUDIRECT_ZIP__` line
+(gpy imports it from memory). So a script with gpy must keep exactly one
+`GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/...src}` line, and must not read files next to itself
+from `src/` other than through gpy. `tests/bats/dist.bats` runs the built files.
+
 The gpy block (`gpy`, `gpy_check`, `gpy_kv`, up to `# ---- end of the gpy block`) is the same in
 every script but for its `GPUDIRECT_SRC=` line: change all copies together.
 `tests/bats/contract.bats` checks that, and that each `gpy_kv` call reads exactly the keys the

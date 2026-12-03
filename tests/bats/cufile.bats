@@ -38,7 +38,7 @@ X'
 
 @test "rdma_ipv4s: no rdma tool, no output" {
     rm "$T/bin/rdma"
-    run in_script install-deps.sh "$VARS; PATH=$T/bin:/usr/bin:/bin; command -v rdma && exit 9; rdma_ipv4s"
+    run in_script install-deps.sh "$VARS; PATH=$T/bin; command -v rdma && exit 9; rdma_ipv4s"   # (only the stubs: the host may have rdma)
     assert_success
     assert_output ""
 }
@@ -47,7 +47,7 @@ X'
     run in_script install-deps.sh "weka_resources"
     assert_contains "NET DEVICE"
     rm "$T/bin/weka"
-    run in_script install-deps.sh "PATH=$T/bin:/usr/bin:/bin; weka_resources"
+    run in_script install-deps.sh "PATH=$T/bin; weka_resources"   # (only the stubs: the host may have weka)
     assert_success
     assert_output ""
 }

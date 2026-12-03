@@ -26,11 +26,27 @@ SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")   # (resolving syml
 # Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
 # the current directory gets imported (these scripts run as root). From a clone, our src/ goes first
 # on sys.path. The installed console scripts set GPUDIRECT_PY to their venv's python, which has the
-# package already, and GPUDIRECT_SRC to "".
+# package already, and GPUDIRECT_SRC to "". In a single-file build (tools/build-dist.py),
+# GPUDIRECT_SRC is zip:<this script>: the package is zipped at its end, after __GPUDIRECT_ZIP__.
 GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/../src}
 gpy() {
     "${GPUDIRECT_PY:-python3}" -I -c 'import runpy, sys
 src = sys.argv.pop(1)
+if src.startswith("zip:"):  # a single-file build: the package is zipped at the end of the script
+    import atexit, base64, os, tempfile
+    try:
+        with open(src[4:], "rb") as f:
+            blob = base64.b64decode(f.read().split(b"\n__GPUDIRECT_ZIP__\n", 1)[1])
+    except (OSError, IndexError, ValueError) as e:
+        sys.stderr.write("gpy: no Python helpers in %s (%s)\n" % (src[4:], e))
+        sys.exit(2)
+    try:
+        fd = os.memfd_create("gpudirect")
+        src = "/proc/self/fd/%d" % fd
+    except (AttributeError, OSError):
+        fd, src = tempfile.mkstemp(suffix=".zip")
+        atexit.register(os.unlink, src)
+    os.write(fd, blob)
 if src:
     sys.path.insert(0, src)
 runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@"
@@ -38,11 +54,17 @@ runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIR
 # Without the helpers, checks would give wrong answers rather than errors: stop instead
 gpy_check() {
     command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "${0##*/}: needs python3" >&2; exit 2; }
-    [[ -z $GPUDIRECT_SRC || -f $GPUDIRECT_SRC/gpudirect/__init__.py ]] || {
+    if [[ $GPUDIRECT_SRC == zip:* ]]; then   # a single-file build: the helpers are in the file itself
+        grep -qsx __GPUDIRECT_ZIP__ "${GPUDIRECT_SRC#zip:}" || {
+            echo "${0##*/}: can't read its Python helpers from ${GPUDIRECT_SRC#zip:}. Download the" \
+                 "script, then run it from the file (bash FILE), rather than piping it into bash" >&2
+            exit 2
+        }
+    elif [[ -n $GPUDIRECT_SRC && ! -f $GPUDIRECT_SRC/gpudirect/__init__.py ]]; then
         echo "${0##*/}: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
              "gpu-direct-tests clone (it needs src/ there), or install it with uv (see README.md)" >&2
         exit 2
-    }
+    fi
 }
 # A helper's KEY=value output (stdin) into variables PREFIX_KEY, for the keys named: KEY for a
 # value (last one wins; "" if absent), KEY@ for a list (an array of every KEY= line; may be empty).
