@@ -193,23 +193,36 @@ sudo ./tools/gds-bench.sh -D /mnt/weka/<dir> --strict -g 0 # GDS vs CPU bounce-b
 
 ## What gets checked
 
-**Platform**: root, bare metal vs VM, Secure Boot, `memlock` ulimit.
-**GPU**: driver present, open vs proprietary kernel modules, persistence mode, BAR1 size.
-**RDMA**: active ports, OFED vs inbox stack, verbs tools.
-**PCIe topology**: GPU→nearest active NIC distance (`PIX/PXB` ✔, `PHB/NODE/SYS` !),
-IOMMU mode per device, ACS on switch ports above GPUs/NICs, link width.
-**GPUDirect RDMA**: `nvidia_peermem` loaded, DMA-BUF capable, then a **functional**
-`ib_write_bw --use_cuda` loopback (and `--use_cuda_dmabuf`). Optionally NCCL with P2P/SHM
-disabled, checking the log for `GDRDMA`.
-**GPUDirect Storage**: libcufile, gdsio, `nvidia-fs` (+ PeerDirect support),
-`cufile.json` (`rdma_dev_addr_list` IPs exist locally and are on ACTIVE RDMA ports,
-compat mode, `fs.weka.rdma_write_support`), `gdscheck -p` (WekaFS / Userspace RDMA / PeerDirect).
-**WekaFS**: CLI, running client container, UDP-mode detection, kernel driver; for every wekafs mount: UDP mount option, read-only, writability (dedicated test directory), free space.
-**GDS functional**: gdsio write+verify, write and read throughput with **`allow_compat_mode=false`**
-(so falling back to CPU is an error, not a slowdown), CPU bounce-buffer write and read baselines (with GDS shown as a multiple of them,
-and a warning if GDS is slower), and confirmation that
-nvidia-fs I/O counters moved. These run whatever the earlier checks found. If GDS fails, the same
-I/O is repeated with `allow_compat_mode=true` to show what cuFile applications get on that node now.
+- **Platform:** root, bare metal vs VM, Secure Boot, `memlock` ulimit.
+- **GPU:** driver present, open vs proprietary kernel modules, persistence mode, BAR1 size.
+- **RDMA:** active ports, OFED vs inbox stack, verbs tools.
+- **PCIe topology:**
+  - distance from each GPU to its nearest active NIC (`PIX`/`PXB` ✔, `PHB`/`NODE`/`SYS` !)
+  - IOMMU mode per device
+  - ACS on the switch ports above GPUs and NICs
+  - link width
+- **GPUDirect RDMA:**
+  - `nvidia_peermem` loaded, DMA-BUF capable
+  - a **functional** `ib_write_bw --use_cuda` loopback (and `--use_cuda_dmabuf`)
+  - optionally NCCL with P2P/SHM disabled, checking its log for `GDRDMA`
+- **GPUDirect Storage:**
+  - libcufile, gdsio, `nvidia-fs` (with PeerDirect support)
+  - `cufile.json`: the `rdma_dev_addr_list` IPs exist locally and are on ACTIVE RDMA ports; compat
+    mode; `fs.weka.rdma_write_support`
+  - `gdscheck -p`: WekaFS, Userspace RDMA, PeerDirect
+- **WekaFS:**
+  - CLI, a running client container, UDP-mode detection, kernel driver
+  - for every wekafs mount: UDP mount option, read-only, writable (in a dedicated test directory),
+    free space
+- **GDS functional:** these run whatever the earlier checks found.
+  - gdsio write + verify
+  - write and read throughput with **`allow_compat_mode=false`**, so falling back to the CPU is an
+    error, not a slowdown
+  - CPU bounce-buffer write and read baselines; GDS is shown as a multiple of them, with a warning
+    if it's slower
+  - the `nvidia-fs` I/O counters moved
+  - if GDS fails, the same I/O again with `allow_compat_mode=true`, to show what cuFile
+    applications get on that node now
 
 ## Requirements on the target node
 
