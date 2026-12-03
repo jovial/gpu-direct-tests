@@ -21,47 +21,65 @@ SYM=ib_register_peer_memory_client
 KVER=$(uname -r) FIX=0 YES=0
 ARCH=$(uname -m)
 OFA_ROOT=""   # (tests point it elsewhere)
+PROG=peermem-check.sh   # (for messages: piped into bash, $0 is "bash")
 SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")   # (resolving symlinks)
 
 # Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
 # the current directory gets imported (these scripts run as root). From a clone, our src/ goes first
 # on sys.path. The installed console scripts set GPUDIRECT_PY to their venv's python, which has the
 # package already, and GPUDIRECT_SRC to "". In a single-file build (tools/build-dist.py),
-# GPUDIRECT_SRC is zip:<this script>: the package is zipped at its end, after __GPUDIRECT_ZIP__.
+# GPUDIRECT_SRC is "zip:": the package is in GPUDIRECT_ZIP (zipped, base64, defined near the end of
+# the script), passed to python on fd 9 and imported from memory (nothing is written to disk).
 GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/../src}
 gpy() {
     "${GPUDIRECT_PY:-python3}" -I -c 'import runpy, sys
 src = sys.argv.pop(1)
-if src.startswith("zip:"):  # a single-file build: the package is zipped at the end of the script
-    import atexit, base64, os, tempfile
+if src == "zip:":  # a single-file build: bash passes the package (zipped, base64) on fd 9
+    import base64, importlib.abc, importlib.util, io, zipfile
     try:
-        with open(src[4:], "rb") as f:
-            blob = base64.b64decode(f.read().split(b"\n__GPUDIRECT_ZIP__\n", 1)[1])
-    except (OSError, IndexError, ValueError) as e:
-        sys.stderr.write("gpy: no Python helpers in %s (%s)\n" % (src[4:], e))
+        with open(9, "rb") as f:
+            z = zipfile.ZipFile(io.BytesIO(base64.b64decode(f.read())))
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        sys.stderr.write("gpy: no Python helpers on fd 9 (%s)\n" % e)
         sys.exit(2)
-    try:
-        fd = os.memfd_create("gpudirect")
-        src = "/proc/self/fd/%d" % fd
-    except (AttributeError, OSError):
-        fd, src = tempfile.mkstemp(suffix=".zip")
-        atexit.register(os.unlink, src)
-    os.write(fd, blob)
+
+    class InMemory(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
+        """Imports the package from the zip in memory: nothing is written to disk."""
+
+        def path(self, name):
+            p = name.replace(".", "/")
+            return next((f for f in (p + "/__init__.py", p + ".py") if f in z.NameToInfo), None)
+
+        def find_spec(self, name, path=None, target=None):
+            f = self.path(name)
+            return f and importlib.util.spec_from_loader(name, self, is_package=self.is_package(name))
+
+        def is_package(self, name):
+            return self.path(name).endswith("/__init__.py")
+
+        def get_source(self, name):
+            return z.read(self.path(name)).decode()
+
+        def get_code(self, name):
+            return compile(z.read(self.path(name)), "single-file-build/" + self.path(name), "exec")
+
+    sys.meta_path.insert(0, InMemory())
+    src = ""
 if src:
     sys.path.insert(0, src)
-runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@"
+runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@" 9< <(printf %s "${GPUDIRECT_ZIP:-}")
 }
 # Without the helpers, checks would give wrong answers rather than errors: stop instead
 gpy_check() {
-    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "${0##*/}: needs python3" >&2; exit 2; }
-    if [[ $GPUDIRECT_SRC == zip:* ]]; then   # a single-file build: the helpers are in the file itself
-        grep -qsx __GPUDIRECT_ZIP__ "${GPUDIRECT_SRC#zip:}" || {
-            echo "${0##*/}: can't read its Python helpers from ${GPUDIRECT_SRC#zip:}. Download the" \
-                 "script, then run it from the file (bash FILE), rather than piping it into bash" >&2
+    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "$PROG: needs python3" >&2; exit 2; }
+    if [[ $GPUDIRECT_SRC == zip: ]]; then   # a single-file build: the helpers are in GPUDIRECT_ZIP
+        [[ -n ${GPUDIRECT_ZIP:-} ]] || {
+            echo "$PROG: this single-file copy has lost its Python helpers (GPUDIRECT_ZIP is empty):" \
+                 "download it again" >&2
             exit 2
         }
     elif [[ -n $GPUDIRECT_SRC && ! -f $GPUDIRECT_SRC/gpudirect/__init__.py ]]; then
-        echo "${0##*/}: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
+        echo "$PROG: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
              "gpu-direct-tests clone (it needs src/ there), or install it with uv (see README.md)" >&2
         exit 2
     fi
@@ -120,19 +138,35 @@ symvers_crc() { awk -v s="$SYM" '$2 == s {print tolower($1); exit}' "$1" 2>/dev/
 mtime() { stat -c %y "$1" 2>/dev/null | cut -d. -f1; }
 
 declare -A MISSING_TOOLS=()
-
-# Everything above only defines functions and defaults; everything below runs. Sourcing the script
-# (as tests/ do) stops here.
-[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0
-
 # An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
-need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
+need_arg() { [[ $# -ge 2 ]] || { echo "$PROG: $1 needs a value" >&2; exit 2; }; }
+# Piped into bash (curl ... | sudo bash -s): the script itself is on stdin, so prompts can't use it
+SCRIPT_ON_STDIN=0
+[[ -n ${BASH_SOURCE[0]:-} ]] || SCRIPT_ON_STDIN=1
+# A y/N answer to PROMPT: from stdin, or /dev/tty when the script is on stdin (no terminal: no)
+confirm() {
+    local ans="" tty=0
+    if [[ $SCRIPT_ON_STDIN -eq 1 ]]; then { exec {tty}</dev/tty; } 2>/dev/null || return 1; fi
+    read -r -p "$1" ans <&"$tty" || true
+    [[ $tty -eq 0 ]] || exec {tty}<&-
+    [[ $ans == [yY]* ]]
+}
+
+# The usage: this script's header comment (piped into bash, there's no file to read it from)
+usage() {
+    if [[ $SCRIPT_ON_STDIN -eq 0 && -r $0 ]]; then sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    else echo "usage: peermem-check.sh [--fix] [--yes] [-k KERNEL]  (see https://github.com/jovial/gpu-direct-tests/blob/master/tools/peermem-check.sh)"; fi
+}
+
+# The script's flow: argument parsing, preflight, the work (called from the last line)
+main() {
+
 while [[ $# -gt 0 ]]; do
     case $1 in
         --fix) FIX=1 ;;
         --yes|-y) YES=1 ;;
         -k) need_arg "$@"; KVER=$2; shift ;;
-        -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -335,8 +369,8 @@ ACTION=$V_ACTION TARGET=$V_TARGET
 [[ $EUID -eq 0 ]] || { echo "--fix needs root" >&2; exit 2; }
 [[ -n $NV ]] || { echo "--fix: no nvidia DKMS module found for $KVER (dkms status)" >&2; exit 1; }
 if [[ $YES -eq 0 ]]; then
-    echo; read -r -p "Apply this fix? [y/N] " ans
-    [[ $ans == [yY]* ]] || exit 1
+    echo
+    confirm "Apply this fix? [y/N] " || exit 1
 fi
 set -e
 if [[ $ACTION == copy ]]; then
@@ -357,3 +391,10 @@ if [[ $KVER == "$(uname -r)" ]]; then
     bad "nvidia_peermem still doesn't load: re-run this tool to see why"
     exit 1
 fi
+}
+
+# Sourced (as tests/ do): definitions only. Run: main, called from the last line, so that when the
+# script is piped into bash the whole of it has been read before anything runs (nothing that reads
+# stdin can then swallow the rest of the script)
+[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0
+main "$@"

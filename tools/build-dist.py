@@ -3,8 +3,9 @@
 
     python3 tools/build-dist.py [--out DIR] [--version VERSION]
 
-The scripts that call Python helpers (gpy) get src/gpudirect/ appended, zipped and base64-encoded
-after a __GPUDIRECT_ZIP__ line; their GPUDIRECT_SRC line points gpy at that (zip:<the script>).
+The scripts that call Python helpers (gpy) get src/gpudirect/, zipped and base64-encoded, in a
+GPUDIRECT_ZIP variable defined just before their last lines; their GPUDIRECT_SRC line becomes "zip:",
+and gpy imports the package from memory. They work copied on their own, or piped into bash.
 Nothing else in them changes. The other files are copied as they are. The output is the same for
 the same sources (fixed zip timestamps), and SHA256SUMS lists it.
 
@@ -38,7 +39,6 @@ AS_IS = {
     "src/gpudirect/redact.py": "redact.py",  # (esxi-gdcheck.sh needs it next to it)
 }
 SRC_LINE = re.compile(r"^GPUDIRECT_SRC=\$\{GPUDIRECT_SRC-\$SELF_DIR/(\.\./)?src\}$", re.M)
-MARK = "__GPUDIRECT_ZIP__"
 
 
 def package_zip() -> bytes:
@@ -53,20 +53,30 @@ def package_zip() -> bytes:
     return buf.getvalue()
 
 
+GUARD = '[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0\n'
+
+
 def single_file(script: str, version: str, blob: bytes) -> str:
+    """The script with its GPUDIRECT_SRC line pointing gpy at GPUDIRECT_ZIP, which holds the package
+    (zipped, base64) and is defined just before the last lines (the guard, then main "$@"). Being
+    read before main runs, it also works when the script is piped into bash."""
     text = (REPO / script).read_text()
     if len(SRC_LINE.findall(text)) != 1:
         raise SystemExit("%s: expected one GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/...src} line" % script)
-    if re.search("^%s$" % MARK, text, re.M):
-        raise SystemExit("%s already contains %s" % (script, MARK))
+    if text.count(GUARD) != 1 or not text.endswith(GUARD + 'main "$@"\n'):
+        raise SystemExit('%s: expected to end with the sourcing guard, then main "$@"' % script)
     line = (
-        "# (single-file build %s: the Python helpers are zipped at the end of this file)\n"
+        "# (single-file build %s: the Python helpers are in GPUDIRECT_ZIP, near the end of this file)\n"
         "GPUDIRECT_BUILD=%s\n"
-        'GPUDIRECT_SRC=${GPUDIRECT_SRC-zip:$(readlink -f "${BASH_SOURCE[0]:-$0}")}' % (version, version)
+        "GPUDIRECT_SRC=${GPUDIRECT_SRC-zip:}" % (version, version)
     )
     text = SRC_LINE.sub(lambda _m: line, text)
-    # bash stops reading at exit, so it never parses what follows
-    return text.rstrip("\n") + "\nexit $?\n%s\n%s" % (MARK, base64.encodebytes(blob).decode())
+    payload = base64.encodebytes(blob).decode()  # (only A-Z a-z 0-9 + / =: safe in single quotes)
+    zipvar = (
+        "# The Python helpers (src/gpudirect, zipped, base64): gpy passes them to python3\n"
+        "GPUDIRECT_ZIP='\n%s'\n" % payload
+    )
+    return text.replace(GUARD, zipvar + GUARD)
 
 
 def git_version() -> str:

@@ -66,7 +66,7 @@ verdict lines), loop over the output and `case` on the key.
 
 Single-file builds: `tools/build-dist.py` replaces the `GPUDIRECT_SRC=` line with
 `zip:<the script itself>` and appends the package, zipped, after a `__GPUDIRECT_ZIP__` line
-(gpy imports it from memory). So a script with gpy must keep exactly one
+(gpy decodes it and imports from it in memory, writing nothing to disk). So a script with gpy must keep exactly one
 `GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/...src}` line, and must not read files next to itself
 from `src/` other than through gpy. `tests/bats/dist.bats` runs the built files.
 
@@ -77,12 +77,17 @@ Python CLI prints; add a case there for every new `gpy_kv` call.
 
 ## Script structure
 
-Each bash script has three parts, so tests can source it without running anything:
+Each bash script with gpy has this shape, so tests can source it without running anything, and so
+it works piped into bash (`curl ... | sudo bash -s -- ARGS`):
 1. defaults and function definitions only
-2. `[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0`
-3. the top-level flow: argument parsing, preflight, the work
+2. `main() { ... }`: the flow (argument parsing, preflight, the work), not re-indented
+3. the last two lines: `[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0`, then `main "$@"`
 
-New functions go above the guard. Code below the guard runs only when the script is executed.
+Nothing runs until the last line, so when the script comes in on stdin bash has read all of it
+first, and no command in it can read the rest of the script as its input. Keep `main "$@"` the
+last line (tools/build-dist.py inserts the helpers just before the guard). Prompts go through
+`confirm`, which asks `/dev/tty` when `SCRIPT_ON_STDIN=1`; don't read the script's own file (`$0`)
+without a fallback (see `usage` in peermem-check.sh). New functions go above `main`.
 Variables that functions read from the system can be pointed elsewhere for tests (`PROC_MOUNTS`,
 `SYS_NET`, `CUFILE_JSON`, `STATE_DIR`, `GPUDIRECT_SRC`). Add one like these when a function
 hard-codes a path that a test needs to fake.

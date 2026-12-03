@@ -28,48 +28,65 @@ set -euo pipefail
 shopt -s extglob   # @(a|b) patterns in [[ ]]
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
-PROG=${0##*/}
+PROG=install-deps.sh   # (for messages: piped into bash, $0 is "bash")
 SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")   # (resolving symlinks)
 
 # Python helpers (src/gpudirect, stdlib only), run isolated (-I) so nothing from the environment or
 # the current directory gets imported (these scripts run as root). From a clone, our src/ goes first
 # on sys.path. The installed console scripts set GPUDIRECT_PY to their venv's python, which has the
 # package already, and GPUDIRECT_SRC to "". In a single-file build (tools/build-dist.py),
-# GPUDIRECT_SRC is zip:<this script>: the package is zipped at its end, after __GPUDIRECT_ZIP__.
+# GPUDIRECT_SRC is "zip:": the package is in GPUDIRECT_ZIP (zipped, base64, defined near the end of
+# the script), passed to python on fd 9 and imported from memory (nothing is written to disk).
 GPUDIRECT_SRC=${GPUDIRECT_SRC-$SELF_DIR/src}
 gpy() {
     "${GPUDIRECT_PY:-python3}" -I -c 'import runpy, sys
 src = sys.argv.pop(1)
-if src.startswith("zip:"):  # a single-file build: the package is zipped at the end of the script
-    import atexit, base64, os, tempfile
+if src == "zip:":  # a single-file build: bash passes the package (zipped, base64) on fd 9
+    import base64, importlib.abc, importlib.util, io, zipfile
     try:
-        with open(src[4:], "rb") as f:
-            blob = base64.b64decode(f.read().split(b"\n__GPUDIRECT_ZIP__\n", 1)[1])
-    except (OSError, IndexError, ValueError) as e:
-        sys.stderr.write("gpy: no Python helpers in %s (%s)\n" % (src[4:], e))
+        with open(9, "rb") as f:
+            z = zipfile.ZipFile(io.BytesIO(base64.b64decode(f.read())))
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        sys.stderr.write("gpy: no Python helpers on fd 9 (%s)\n" % e)
         sys.exit(2)
-    try:
-        fd = os.memfd_create("gpudirect")
-        src = "/proc/self/fd/%d" % fd
-    except (AttributeError, OSError):
-        fd, src = tempfile.mkstemp(suffix=".zip")
-        atexit.register(os.unlink, src)
-    os.write(fd, blob)
+
+    class InMemory(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
+        """Imports the package from the zip in memory: nothing is written to disk."""
+
+        def path(self, name):
+            p = name.replace(".", "/")
+            return next((f for f in (p + "/__init__.py", p + ".py") if f in z.NameToInfo), None)
+
+        def find_spec(self, name, path=None, target=None):
+            f = self.path(name)
+            return f and importlib.util.spec_from_loader(name, self, is_package=self.is_package(name))
+
+        def is_package(self, name):
+            return self.path(name).endswith("/__init__.py")
+
+        def get_source(self, name):
+            return z.read(self.path(name)).decode()
+
+        def get_code(self, name):
+            return compile(z.read(self.path(name)), "single-file-build/" + self.path(name), "exec")
+
+    sys.meta_path.insert(0, InMemory())
+    src = ""
 if src:
     sys.path.insert(0, src)
-runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@"
+runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$GPUDIRECT_SRC" "$@" 9< <(printf %s "${GPUDIRECT_ZIP:-}")
 }
 # Without the helpers, checks would give wrong answers rather than errors: stop instead
 gpy_check() {
-    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "${0##*/}: needs python3" >&2; exit 2; }
-    if [[ $GPUDIRECT_SRC == zip:* ]]; then   # a single-file build: the helpers are in the file itself
-        grep -qsx __GPUDIRECT_ZIP__ "${GPUDIRECT_SRC#zip:}" || {
-            echo "${0##*/}: can't read its Python helpers from ${GPUDIRECT_SRC#zip:}. Download the" \
-                 "script, then run it from the file (bash FILE), rather than piping it into bash" >&2
+    command -v "${GPUDIRECT_PY:-python3}" >/dev/null || { echo "$PROG: needs python3" >&2; exit 2; }
+    if [[ $GPUDIRECT_SRC == zip: ]]; then   # a single-file build: the helpers are in GPUDIRECT_ZIP
+        [[ -n ${GPUDIRECT_ZIP:-} ]] || {
+            echo "$PROG: this single-file copy has lost its Python helpers (GPUDIRECT_ZIP is empty):" \
+                 "download it again" >&2
             exit 2
         }
     elif [[ -n $GPUDIRECT_SRC && ! -f $GPUDIRECT_SRC/gpudirect/__init__.py ]]; then
-        echo "${0##*/}: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
+        echo "$PROG: its Python helpers aren't in $GPUDIRECT_SRC/gpudirect. Run it from the" \
              "gpu-direct-tests clone (it needs src/ there), or install it with uv (see README.md)" >&2
         exit 2
     fi
@@ -190,7 +207,9 @@ NEED_REBOOT=0
 DKMS_REBUILT_NOW=0 PEERMEM_TRIAL_OK=0
 REBOOT_WHY=""     # found while planning: a reboot is needed even if nothing is installed
 
-apt_install() { apt-get install -y --no-install-recommends "$@"; }
+# (conffiles: keep the installed ones without asking: there may be no terminal, e.g. piped into bash)
+APT_CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+apt_install() { apt-get install -y --no-install-recommends "${APT_CONF[@]}" "$@"; }
 # curl for the NVIDIA/DOCA downloads. If no proxy is set in the environment (sudo drops it by
 # default), use apt's Acquire::https/http::Proxy so it works wherever apt-get works.
 APT_PROXY=""
@@ -803,10 +822,8 @@ do_uninstall() {
     fi
     [[ $DRY_RUN -eq 1 ]] && { echo; echo "Dry run: nothing changed."; exit 0; }
     if [[ $ASSUME_YES -eq 0 ]]; then
-        [[ -t 0 ]] || die "No terminal to confirm on: re-run with --yes to apply, or --dry-run"
         echo
-        read -r -p "Undo these changes? [y/N] " ans
-        [[ $ans =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Aborted: nothing changed."; exit 1; }
+        confirm "Undo these changes? [y/N] " || { echo "Aborted: nothing changed."; exit 1; }
     fi
 
     PHASE=apply
@@ -847,7 +864,7 @@ do_uninstall() {
     if [[ ${#args[@]} -gt 0 ]]; then
         mapfile -t unexpected < <(apt_sim_removals "${args[@]}" | grep -vxF -f <(printf '%s\n' "${remove[@]}" "" | native_names) || true)
         [[ ${#unexpected[@]} -eq 0 ]] || { list_block "${unexpected[@]}"; die "apt would also remove the package(s) above, which this script did not install: stopping. Files and repos are already undone; packages are unchanged"; }
-        apt-get install -y --purge --allow-downgrades --allow-change-held-packages "${args[@]}"
+        apt-get install -y --purge --allow-downgrades --allow-change-held-packages "${APT_CONF[@]}" "${args[@]}"
         ok "packages removed / restored"
     fi
     local mod mv
@@ -1217,13 +1234,26 @@ cufile_wanted() {
 }
 
 # ================================================================== MAIN ===
-# Everything above only defines functions and defaults; everything below runs. Sourcing the script
-# (as tests/ does) stops here.
-[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0
+# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
+need_arg() { [[ $# -ge 2 ]] || { echo "$PROG: $1 needs a value" >&2; exit 2; }; }
+# Piped into bash (curl ... | sudo bash -s): the script itself is on stdin, so prompts can't use it
+SCRIPT_ON_STDIN=0
+[[ -n ${BASH_SOURCE[0]:-} ]] || SCRIPT_ON_STDIN=1
+# A y/N answer to PROMPT from the terminal: stdin's, or /dev/tty when the script is on stdin.
+# No terminal: stop (--yes, or --dry-run)
+confirm() {
+    local ans="" tty=0
+    if [[ $SCRIPT_ON_STDIN -eq 1 ]]; then { exec {tty}</dev/tty; } 2>/dev/null || tty=""; fi
+    [[ -n $tty && -t $tty ]] || die "No terminal to confirm on: re-run with --yes to apply, or --dry-run"
+    read -r -p "$1" ans <&"$tty" || true
+    [[ $tty -eq 0 ]] || exec {tty}<&-
+    [[ $ans =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# The script's flow: argument parsing, preflight, the work (called from the last line)
+main() {
 
 ORIG_ARGS=("$@")
-# An option's value: "shift 2" with nothing left would leave $1 as it is and loop forever
-need_arg() { [[ $# -ge 2 ]] || { echo "${0##*/}: $1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         -y|--yes)           ASSUME_YES=1; shift ;;
@@ -1710,10 +1740,8 @@ for i in "${!PLAN_DESC[@]}"; do printf '    %2d. %s\n' $((i + 1)) "${PLAN_DESC[$
 [[ $DRY_RUN -eq 1 ]] && { echo; echo "Dry run: nothing changed."; exit 0; }
 
 if [[ $ASSUME_YES -eq 0 ]]; then
-    [[ -t 0 ]] || die "No terminal to confirm on: re-run with --yes to apply, or --dry-run"
     echo
-    read -r -p "Apply these changes? [y/N] " ans
-    [[ $ans =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Aborted: nothing changed."; exit 1; }
+    confirm "Apply these changes? [y/N] " || { echo "Aborted: nothing changed."; exit 1; }
 fi
 
 # ================================================================= APPLY ===
@@ -1790,3 +1818,10 @@ elif [[ -n ${GPUDIRECT_BUILD:-} ]]; then   # a single-file download: gdcheck.sh 
 else
     echo "      sudo $SELF_DIR/gdcheck.sh -m /mnt/weka/<dir>"
 fi
+}
+
+# Sourced (as tests/ do): definitions only. Run: main, called from the last line, so that when the
+# script is piped into bash the whole of it has been read before anything runs (nothing that reads
+# stdin can then swallow the rest of the script)
+[[ ${BASH_SOURCE[0]:-$0} == "$0" ]] || return 0
+main "$@"

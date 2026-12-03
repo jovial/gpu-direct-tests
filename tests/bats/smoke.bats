@@ -56,3 +56,16 @@ no_new_files() { [[ -z $(ls -A "$T" | grep -v '^bin$') ]]; }
     assert_contains "No support bundle made"
     [[ ! -e $T/esxi-x.tgz ]]
 }
+
+@test "confirm: piped (script on stdin) with no terminal: install-deps refuses, peermem-check says no" {
+    command -v setsid >/dev/null || skip "needs setsid"
+    # (setsid: no controlling terminal, so /dev/tty can't be opened, wherever the tests run)
+    run setsid -w bash -c 'set -euo pipefail; source "$1"; SCRIPT_ON_STDIN=1; confirm "Apply? " </dev/null; echo yes' x "$REPO/install-deps.sh"
+    assert_failure
+    assert_contains "No terminal to confirm on"
+    run setsid -w bash -c 'source "$1"; SCRIPT_ON_STDIN=1; confirm "Apply? " <<<y && echo yes || echo no' x "$REPO/tools/peermem-check.sh"
+    assert_output no
+    # run from a file, stdin's answer still counts (e.g. yes | peermem-check --fix)
+    run setsid -w bash -c 'source "$1"; confirm "Apply? " <<<y && echo yes || echo no' x "$REPO/tools/peermem-check.sh"
+    assert_output yes
+}

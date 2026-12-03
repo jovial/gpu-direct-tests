@@ -21,14 +21,18 @@ actually work on a GPU node, with a tick or cross per check.
 
 ## Quick start
 
+On the GPU node:
+
 ```bash
-scp -r gpu-direct-tests gpu-node:
-ssh gpu-node
+git clone https://github.com/jovial/gpu-direct-tests.git
 sudo ./gpu-direct-tests/install-deps.sh --dry-run   # what would be installed/changed
 sudo ./gpu-direct-tests/install-deps.sh             # shows the plan again and asks before applying
 sudo ./gpu-direct-tests/gdcheck.sh                  # finds the wekafs mounts, asks which to test if several
 sudo ./gpu-direct-tests/install-deps.sh --uninstall # undo what install-deps.sh changed (plan + confirm)
 ```
+
+`git pull` in the clone gets the latest. No internet access on the node: clone elsewhere and copy
+the whole directory across (`scp -r gpu-direct-tests gpu-node:`), or use the single files below.
 
 `install-deps.sh` records every change it makes in `/var/lib/gpu-direct-tests/install-state`
 (packages added/upgraded/removed, holds, files written with backups of originals, services).
@@ -48,10 +52,11 @@ I/O test on one of them: `-m DIR` picks it, `-m all` tests each mount. Test file
 
 ### Single files, without a clone
 
-Each script is also published as one self-contained file (its Python helpers are zipped at the end),
+Each script is also published as one self-contained file (its Python helpers are embedded in it),
 so you can copy just that file to a node. `latest` follows `master` (rebuilt on every push); for a
-fixed version, use a `v*` release instead
-(`.../releases/download/v0.2.0/gdcheck.sh`):
+fixed version, use a `v*` release instead (`.../releases/download/v0.2.0/gdcheck.sh`).
+
+The recommended way: download, check the checksums, then run.
 
 ```bash
 U=https://github.com/jovial/gpu-direct-tests/releases/download/latest
@@ -63,12 +68,25 @@ sudo bash install-deps.sh --dry-run
 sudo bash gdcheck.sh
 ```
 
-Download, then run: don't pipe them into bash (the scripts read their own file for the helpers,
-and stop if they can't). If `sha256sum -c` fails right after a push to `master`, the release was
-being updated: download again.
-They still need `python3` (3.8 or later). `gdcheck`'s report records which build ran
+If `sha256sum -c` fails right after a push to `master`, the release was being updated: download
+again. The scripts need `python3` (3.8 or later). `gdcheck`'s report records which build ran
 (`diag/system.log`). On a node without internet access, download on another machine and `scp` the
 files across.
+
+#### For the reckless: pipe it into bash
+
+No checksum check, and you run as root whatever the network handed you. It works (`-s --` passes the
+options; prompts still ask your terminal):
+
+```bash
+U=https://github.com/jovial/gpu-direct-tests/releases/download/latest
+curl -fsSL $U/gdcheck.sh       | sudo bash -s -- -m /mnt/weka/gds-test
+curl -fsSL $U/peermem-check.sh | sudo bash -s
+curl -fsSL $U/install-deps.sh  | sudo bash -s -- --dry-run
+```
+
+Fine for a quick look on a test node. For anything that changes the system (install-deps without
+`--dry-run`, peermem-check `--fix`), use the checked download above.
 
 ### With uv
 
